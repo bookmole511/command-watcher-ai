@@ -9,7 +9,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects import mysql
 
-auth_metadata = MetaData()
+AUTH_SCHEMA = "watcher_auth"  # symbolic name translated to configured DB
+auth_metadata = MetaData(schema=AUTH_SCHEMA)
 event_metadata = MetaData()
 UTC_DT = DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb")
 OPTIONS = dict(mariadb_engine="InnoDB", mariadb_charset="utf8mb4",
@@ -28,14 +29,14 @@ users = Table("watcher_users", auth_metadata,
     **OPTIONS)
 sessions = Table("watcher_sessions", auth_metadata,
     Column("token_digest", String(64), primary_key=True),
-    Column("user_id", String(36), ForeignKey("watcher_users.user_id"), nullable=False),
+    Column("user_id", String(36), ForeignKey(f"{AUTH_SCHEMA}.watcher_users.user_id"), nullable=False),
     Column("created_at", UTC_DT, nullable=False),
     Column("expires_at", UTC_DT, nullable=False),
     Column("revoked_at", UTC_DT),
     Index("ix_watcher_session_user", "user_id", "expires_at"), **OPTIONS)
 grants = Table("watcher_grants", auth_metadata,
     Column("grant_id", String(36), primary_key=True),
-    Column("user_id", String(36), ForeignKey("watcher_users.user_id"), nullable=False),
+    Column("user_id", String(36), ForeignKey(f"{AUTH_SCHEMA}.watcher_users.user_id"), nullable=False),
     Column("scope_id", String(128), nullable=False),
     # NULL means an EXPLICIT operator-approved wildcard within the scope.
     Column("host_id", String(128)),
@@ -57,7 +58,7 @@ audit = Table("watcher_access_audit", auth_metadata,
     Index("ix_watcher_audit_time", "occurred_at", "audit_id"), **OPTIONS)
 analyses = Table("watcher_analysis_history", auth_metadata,
     Column("analysis_id", String(36), primary_key=True),
-    Column("owner_id", String(36), ForeignKey("watcher_users.user_id"), nullable=False),
+    Column("owner_id", String(36), ForeignKey(f"{AUTH_SCHEMA}.watcher_users.user_id"), nullable=False),
     Column("access_version", Integer, nullable=False),
     Column("grant_digest", String(64), nullable=False),
     Column("result", JSON(none_as_null=True), nullable=False),

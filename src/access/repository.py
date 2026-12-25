@@ -51,7 +51,7 @@ class ScopedRepository:
     def context(self):
         return self._store.current(self._identity,self._request_id,require_read=True)
 
-    def _run(self, operation, action):
+    def _run(self, operation, action, filters=None):
         failure=None
         with self._store.engine.begin() as conn:
             ctx=self._store.context(conn,self._identity)
@@ -62,6 +62,12 @@ class ScopedRepository:
                 failure=AccessFailure("ACCESS_DENIED",403)
                 reason="role_not_allowed"
             else:
+                if filters is not None and not self._filter_allowed(ctx, *filters):
+                    # Explicit out-of-scope filter: return the same empty
+                    # result as no matching data, but record denial internally.
+                    self._store.audit(conn,operation=operation,outcome="denied",
+                        reason="filter_out_of_scope",request_id=self._request_id,
+                        user_id=self._identity.user_id)
                 value=action(conn,ctx)
                 if value is _MISSING:
                     failure=AccessFailure("OBJECT_NOT_FOUND",404)
@@ -72,6 +78,14 @@ class ScopedRepository:
         if failure:
             raise failure
         return value
+
+    @staticmethod
+    def _filter_allowed(ctx, scope_id, host_id, actor_id):
+        return any(g.role in READ_ROLES
+                   and (scope_id is None or g.scope_id == scope_id)
+                   and (host_id is None or g.host_id is None or g.host_id == host_id)
+                   and (actor_id is None or g.actor_id is None or g.actor_id == actor_id)
+                   for g in ctx.grants)
 
     @staticmethod
     def _filters(ctx,scope_id=None,host_id=None,actor_id=None):
@@ -88,7 +102,7 @@ class ScopedRepository:
             stmt=select(*_PUBLIC_COLUMNS).where(*self._filters(ctx,scope_id,host_id,actor_id)).order_by(
                 events.c.occurred_at.desc(),events.c.event_id.desc(),events.c.scope_id).limit(limit)
             return [_public(row) for row in conn.execute(stmt).mappings()]
-        return self._run("events.list",read)
+        return self._run("events.list",read,(scope_id,host_id,actor_id))
 
     def detail(self,event_id,*,scope_id=None):
         def read(conn,ctx):
@@ -107,7 +121,8 @@ class ScopedRepository:
         return {k:int(v) for k,v in conn.execute(stmt).mappings().one().items()}
 
     def summary(self,*,scope_id=None,host_id=None,actor_id=None):
-        return self._run("events.summary",lambda c,ctx:self._summary(c,ctx,scope_id,host_id,actor_id))
+        return self._run("events.summary",lambda c,ctx:self._summary(c,ctx,scope_id,host_id,actor_id),
+                         (scope_id,host_id,actor_id))
 
     def save_summary(self,*,scope_id=None,host_id=None,actor_id=None):
         """Internal typed example; D03 will call scoped plans, not raw history writes."""
@@ -117,7 +132,7 @@ class ScopedRepository:
             conn.execute(insert(analyses).values(analysis_id=analysis_id,owner_id=ctx.user_id,
                 access_version=ctx.access_version,grant_digest=ctx.digest,result=result,created_at=self._store.now(conn)))
             return {"analysis_id":analysis_id,**result}
-        return self._run("analyses.save_summary",write)
+        return self._run("analyses.save_summary",write,(scope_id,host_id,actor_id))
 
     def get_analysis(self,analysis_id):
         def read(conn,ctx):

@@ -53,15 +53,18 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
         request.state.request_id=str(uuid4())
         response=await call_next(request)
         response.headers["Cache-Control"]="no-store"
+        response.headers["X-Content-Type-Options"]="nosniff"
         response.headers["X-Request-ID"]=request.state.request_id
         return response
 
     def error_response(request,code,status,execution_time=0.0):
-        headers={}
+        headers={"Cache-Control":"no-store","X-Request-ID":request.state.request_id,
+                 "X-Content-Type-Options":"nosniff"}
         if status==401: headers["WWW-Authenticate"]="Bearer"
         if status==429: headers["Retry-After"]="60"
         if request.url.path=="/query":
             body,_=build_public_error_response(error_code=code,execution_time=execution_time,http_status=status)
+            body["request_id"]=request.state.request_id
             return JSONResponse(status_code=status,content=body,headers=headers)
         return JSONResponse(status_code=status,headers=headers,content={
             "request_id":request.state.request_id,"code":code,

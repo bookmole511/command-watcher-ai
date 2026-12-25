@@ -75,7 +75,10 @@ def _username(value: str) -> str | None:
 
 
 def _password_bytes(value: str) -> bool:
-    return isinstance(value,str) and 0 < len(value.encode("utf-8")) <= 1024
+    try:
+        return isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 1024
+    except UnicodeEncodeError:
+        return False
 
 
 class AccessStore:
@@ -155,11 +158,12 @@ class AccessStore:
         return gid
 
     def revoke_grant(self, grant_id: str) -> bool:
-        with self.engine.begin() as conn:
-            # Observe the owner, then take locks in the same user -> grant order
-            # as access resolution. Recheck after locking the user.
+        # Do not establish a repeatable-read snapshot before locking the user.
+        with self.engine.connect() as conn:
             owner=conn.scalar(select(grants.c.user_id).where(grants.c.grant_id==grant_id))
-            if owner is None: return False
+        if owner is None:
+            return False
+        with self.engine.begin() as conn:
             conn.execute(select(users.c.user_id).where(users.c.user_id==owner).with_for_update()).one()
             changed=conn.execute(update(grants).where(grants.c.grant_id==grant_id,
                                 grants.c.user_id==owner,grants.c.enabled.is_(True)).values(enabled=False))
@@ -214,31 +218,40 @@ class AccessStore:
                            request_id=request_id,user_id=row["user_id"])
         return token
 
-    def _context_digest(self, conn, digest: str) -> AccessContext | None:
-        now=self.now(conn)
-        row=conn.execute(select(users.c.user_id,users.c.username,users.c.access_version).select_from(
-            sessions.join(users,sessions.c.user_id==users.c.user_id)).where(
-            sessions.c.token_digest==digest,sessions.c.revoked_at.is_(None),
-            sessions.c.expires_at>now,users.c.enabled.is_(True)).with_for_update()).mappings().one_or_none()
+    def context(self, conn, identity: Identity) -> AccessContext | None:
+        # Lock user first, then session, then grants. All permission mutations
+        # share the user lock; no earlier consistent read pins a stale snapshot.
+        row=conn.execute(select(users.c.user_id, users.c.username, users.c.access_version).where(
+            users.c.user_id==identity.user_id, users.c.enabled.is_(True)
+        ).with_for_update()).mappings().one_or_none()
         if row is None:
+            return None
+        now=self.now(conn)
+        session=conn.scalar(select(sessions.c.token_digest).where(
+            sessions.c.token_digest==identity.token_digest,
+            sessions.c.user_id==identity.user_id,
+            sessions.c.revoked_at.is_(None),sessions.c.expires_at>now
+        ).with_for_update())
+        if session is None:
             return None
         values=conn.execute(select(grants.c.scope_id,grants.c.host_id,grants.c.actor_id,grants.c.role).where(
             grants.c.user_id==row["user_id"],grants.c.enabled.is_(True)).with_for_update()).mappings().all()
         return AccessContext(row["user_id"],row["username"],row["access_version"],
                              tuple(Grant(**dict(v)) for v in values if v["role"] in ROLES))
 
-    def context(self, conn, identity: Identity) -> AccessContext | None:
-        ctx=self._context_digest(conn,identity.token_digest)
-        return ctx if ctx is not None and ctx.user_id==identity.user_id else None
-
     def authenticate(self, token: str, request_id: str) -> Identity:
         identity=None
+        digest=hashlib.sha256(token.encode()).hexdigest() if _SESSION_RE.fullmatch(token) else ""
+        if digest:
+            # Resolve the immutable session owner separately. Revalidate all
+            # mutable facts in the user-first locking transaction below.
+            with self.engine.connect() as conn:
+                owner=conn.scalar(select(sessions.c.user_id).where(sessions.c.token_digest==digest))
+            if owner is not None:
+                identity=Identity(owner,digest)
         with self.engine.begin() as conn:
-            digest=hashlib.sha256(token.encode()).hexdigest() if _SESSION_RE.fullmatch(token) else ""
-            ctx=self._context_digest(conn,digest) if digest else None
-            if ctx is not None:
-                identity=Identity(ctx.user_id,digest)
-            else:
+            if identity is None or self.context(conn,identity) is None:
+                identity=None
                 self.audit(conn,operation="session.check",outcome="denied",reason="invalid_session",
                            request_id=request_id)
         if identity is None:
@@ -260,6 +273,7 @@ class AccessStore:
 
     def logout(self, identity: Identity, request_id: str):
         with self.engine.begin() as conn:
+            conn.execute(select(users.c.user_id).where(users.c.user_id==identity.user_id).with_for_update()).one_or_none()
             conn.execute(update(sessions).where(sessions.c.token_digest==identity.token_digest,
                 sessions.c.user_id==identity.user_id,sessions.c.revoked_at.is_(None)).values(revoked_at=self.now(conn)))
             self.audit(conn,operation="logout",outcome="success",reason=None,
