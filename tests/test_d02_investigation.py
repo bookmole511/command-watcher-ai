@@ -637,12 +637,14 @@ class D02InvestigationTests(unittest.TestCase):
         from src.access.schema import case_evidence_trigger_statements
         statements = case_evidence_trigger_statements("mariadb", "watcher_auth_test")
         joined = "\n".join(statements)
+        self.assertNotIn("DROP TRIGGER", joined)
         for action in ("update", "delete"):
             trigger = f"trg_watcher_case_evidence_no_{action}"
-            self.assertIn(f"DROP TRIGGER IF EXISTS `watcher_auth_test`.`{trigger}`", joined)
-            self.assertIn(f"CREATE TRIGGER `watcher_auth_test`.`{trigger}`", joined)
+            self.assertIn(
+                f"CREATE TRIGGER IF NOT EXISTS `watcher_auth_test`.`{trigger}`", joined)
         self.assertIn("ON `watcher_auth_test`.`watcher_case_evidence`", joined)
         sqlite = "\n".join(case_evidence_trigger_statements("sqlite", None))
+        self.assertNotIn("DROP TRIGGER", sqlite)
         self.assertIn("CREATE TRIGGER IF NOT EXISTS trg_watcher_case_evidence_no_update", sqlite)
         self.assertIn("ON watcher_case_evidence", sqlite)
         self.assertNotIn("watcher_auth_test", sqlite)

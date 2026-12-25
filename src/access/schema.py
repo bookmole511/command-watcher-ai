@@ -203,13 +203,12 @@ def _qualified_trigger_name(dialect, schema, name):
 
 
 def case_evidence_trigger_statements(dialect, schema):
-    """Return DROP/CREATE DDL for case-evidence immutability triggers."""
+    """Return CREATE TRIGGER IF NOT EXISTS DDL for case-evidence immutability."""
     table = _qualified_auth_table(dialect, schema, "watcher_case_evidence")
     statements = []
     for action in ("UPDATE", "DELETE"):
         trigger = _qualified_trigger_name(
             dialect, schema, f"trg_watcher_case_evidence_no_{action.lower()}")
-        statements.append(f"DROP TRIGGER IF EXISTS {trigger}")
         if dialect == "sqlite":
             statements.append(
                 f"CREATE TRIGGER IF NOT EXISTS {trigger} "
@@ -217,7 +216,7 @@ def case_evidence_trigger_statements(dialect, schema):
                 "BEGIN SELECT RAISE(ABORT, 'case_evidence is immutable'); END")
         else:
             statements.append(
-                f"CREATE TRIGGER {trigger} "
+                f"CREATE TRIGGER IF NOT EXISTS {trigger} "
                 f"BEFORE {action} ON {table} "
                 "FOR EACH ROW "
                 "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'case_evidence is immutable'")
