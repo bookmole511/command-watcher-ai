@@ -1,123 +1,131 @@
+"""D01 secured API shell. D03 will provide the scoped analysis executor."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from threading import Lock
+from typing import Any, Protocol
+import time
+from uuid import uuid4
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
-from pydantic import BaseModel
-from typing import Optional
-import time
-from pathlib import Path
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 
-from src.api.contracts import (
-    build_public_error_response,
-    build_query_compat_response,
-)
-from src.config import (
-    LLM_MODEL,
-    LLM_NUM_CTX,
-    LLM_NUM_PREDICT,
-    LLM_NUM_THREAD,
-    LLM_TEMPERATURE,
-)
-from src.graph.workflow import CommandWatcherWorkflow
-from src.llm import create_chat_ollama
+from src.api.access import AccessFailure, AccessStore
+from src.api.access_router import LoginLimiter, create_access_router, repository_for
+from src.api.contracts import build_public_error_response, build_query_compat_response
+from src.access.repository import ScopedRepository
 
-app = FastAPI(title="Command Watcher AI")
 
-# 전역 workflow
-workflow = None
-
-@app.on_event("startup")
-async def startup_event():
-    global workflow
-    llm = create_chat_ollama(
-        model=LLM_MODEL,
-        temperature=LLM_TEMPERATURE,
-        num_ctx=LLM_NUM_CTX,
-        num_thread=LLM_NUM_THREAD,
-        num_predict=LLM_NUM_PREDICT,
-        base_url="http://127.0.0.1:11434"   # ← 여기 추가 (가장 중요!)
-    )
-    workflow = CommandWatcherWorkflow(llm)
-    print(f"🚀 Command Watcher AI 서버 시작됨 (Model: {LLM_MODEL})")
+class ScopedAnalysisExecutor(Protocol):
+    def __call__(self, user_query: str, repository: ScopedRepository) -> Mapping[str, Any]:
+        """D03 must use only scoped operations, not legacy unrestricted DB tools."""
 
 
 class QueryRequest(BaseModel):
-    query: str
-    thread_id: Optional[str] = "default"
+    query: str=Field(max_length=8192)
+    # Accepted for display-client compatibility but not used as a checkpoint ID.
+    thread_id: str|None=Field(default=None,max_length=128)
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    payload, status_code = build_public_error_response(
-        error_code="INVALID_REQUEST",
-        execution_time=0.0,
-        http_status=422,
-    )
-    return JSONResponse(status_code=status_code, content=payload)
+ERRORS={
+    "AUTH_REQUIRED":"Authentication required.",
+    "ACCESS_DENIED":"Access denied.",
+    "OBJECT_NOT_FOUND":"Object not found.",
+    "INVALID_REQUEST":"Invalid request.",
+    "REQUEST_TOO_LARGE":"Request too large.",
+    "RATE_LIMITED":"Too many requests. Try again later.",
+    "ACCESS_STORE_UNAVAILABLE":"Access service unavailable.",
+    "WORKFLOW_UNAVAILABLE":"Scoped analysis unavailable.",
+}
 
 
-@app.exception_handler(HTTPException)
-async def http_exception_handler(request: Request, exc: HTTPException):
-    code = "INVALID_QUERY" if exc.status_code == 400 else "INTERNAL_ERROR"
-    if exc.status_code == 503:
-        code = "WORKFLOW_UNAVAILABLE"
-    payload, status_code = build_public_error_response(
-        error_code=code,
-        execution_time=0.0,
-        http_status=exc.status_code,
-    )
-    return JSONResponse(status_code=status_code, content=payload)
+def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnalysisExecutor|None=None):
+    app=FastAPI(title="Command Watcher AI")
+    app.state.access_store=access_store
+    app.state.access_lock=Lock()
+    app.state.login_limiter=LoginLimiter()
+    app.state.scoped_executor=scoped_executor
+
+    @app.middleware("http")
+    async def request_context(request: Request,call_next):
+        request.state.request_id=str(uuid4())
+        response=await call_next(request)
+        response.headers["Cache-Control"]="no-store"
+        response.headers["X-Request-ID"]=request.state.request_id
+        return response
+
+    def error_response(request,code,status,execution_time=0.0):
+        headers={}
+        if status==401: headers["WWW-Authenticate"]="Bearer"
+        if status==429: headers["Retry-After"]="60"
+        if request.url.path=="/query":
+            body,_=build_public_error_response(error_code=code,execution_time=execution_time,http_status=status)
+            return JSONResponse(status_code=status,content=body,headers=headers)
+        return JSONResponse(status_code=status,headers=headers,content={
+            "request_id":request.state.request_id,"code":code,
+            "retryable":status in (429,503),"message":ERRORS.get(code,"Request failed.")
+        })
+
+    @app.exception_handler(AccessFailure)
+    async def access_exception_handler(request: Request,exc: AccessFailure):
+        return error_response(request,exc.code,exc.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request,exc: RequestValidationError):
+        return error_response(request,"INVALID_REQUEST",422)
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(request: Request,exc: HTTPException):
+        code={401:"AUTH_REQUIRED",403:"ACCESS_DENIED",404:"OBJECT_NOT_FOUND",422:"INVALID_REQUEST",
+              503:"WORKFLOW_UNAVAILABLE"}.get(exc.status_code,"INVALID_QUERY" if exc.status_code==400 else "INTERNAL_ERROR")
+        return error_response(request,code,exc.status_code)
+
+    @app.exception_handler(Exception)
+    async def internal_error_handler(request: Request,exc: Exception):
+        # Never return raw SQL, credentials, query text or traceback.
+        return error_response(request,"ACCESS_STORE_UNAVAILABLE" if request.url.path.startswith("/api/v2/") else
+                              "INTERNAL_ERROR",503)
+
+    @app.get("/",response_class=HTMLResponse)
+    def home():
+        # The old page stores raw history in browser localStorage and has no
+        # authenticated UI. D02 replaces it. Do not expose that old UI here.
+        return HTMLResponse("<h1>Command Watcher AI</h1><p>Authenticated API enabled. "
+                            "The authenticated analyst UI will be provided in D02.</p>")
+
+    @app.post("/query")
+    def query(body: QueryRequest,request: Request):
+        start=time.monotonic()
+        try:
+            repo=repository_for(request)
+            before=repo.context()
+            if not body.query.strip():
+                return error_response(request,"INVALID_QUERY",400,round(time.monotonic()-start,2))
+            executor=request.app.state.scoped_executor
+            # The legacy Workflow invokes raw command_history SQL and unscoped
+            # Chroma; there is no production fallback until D03 implements plans.
+            if executor is None:
+                return error_response(request,"WORKFLOW_UNAVAILABLE",503,round(time.monotonic()-start,2))
+            result=executor(body.query.strip(),repo)
+            after=repo.context()
+            if before.access_version!=after.access_version or before.digest!=after.digest:
+                raise AccessFailure("ACCESS_DENIED",403)
+            payload,status=build_query_compat_response(result,execution_time=round(time.monotonic()-start,2))
+            return JSONResponse(status_code=status,content=payload)
+        except AccessFailure as exc:
+            return error_response(request,exc.code,exc.status,round(time.monotonic()-start,2))
+        except Exception:
+            return error_response(request,"INTERNAL_ERROR",503,round(time.monotonic()-start,2))
+
+    app.include_router(create_access_router())
+    return app
 
 
-@app.get("/", response_class=FileResponse)
-async def home():
-    """현대적인 Command Watcher AI UI"""
-    template_path = Path(__file__).parent.parent.parent / "templates" / "index.html"
-    if template_path.exists():
-        return FileResponse(str(template_path), media_type="text/html")
-    return HTMLResponse("<h1>UI 템플릿을 찾을 수 없습니다. templates/index.html 파일을 확인하세요.</h1>")
+app=create_app()
 
 
-@app.post("/query")
-async def query(request: QueryRequest):
-    start_time = time.time()
-    try:
-        if not request.query or not request.query.strip():
-            payload, status_code = build_public_error_response(
-                error_code="INVALID_QUERY",
-                execution_time=round(time.time() - start_time, 2),
-                http_status=400,
-            )
-            return JSONResponse(status_code=status_code, content=payload)
-
-        if workflow is None:
-            payload, status_code = build_public_error_response(
-                error_code="WORKFLOW_UNAVAILABLE",
-                execution_time=round(time.time() - start_time, 2),
-                http_status=503,
-            )
-            return JSONResponse(status_code=status_code, content=payload)
-        
-        result = workflow.invoke(
-            user_query=request.query.strip(),
-            thread_id=request.thread_id
-        )
-
-        payload, status_code = build_query_compat_response(
-            result,
-            execution_time=round(time.time() - start_time, 2),
-        )
-        return JSONResponse(status_code=status_code, content=payload)
-    except HTTPException:
-        raise
-    except Exception:
-        payload, status_code = build_public_error_response(
-            error_code="INTERNAL_ERROR",
-            execution_time=round(time.time() - start_time, 2),
-            http_status=503,
-        )
-        return JSONResponse(status_code=status_code, content=payload)
-
-
-if __name__ == "__main__":
+if __name__=="__main__":
     import uvicorn
-    uvicorn.run("src.api.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("src.api.main:app",host="127.0.0.1",port=8000)

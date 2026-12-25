@@ -107,6 +107,9 @@ RAW_DUMP_KEYS = frozenset(
 )
 
 PUBLIC_ERROR_MESSAGES = {
+    "AUTH_REQUIRED": "로그인이 필요합니다.",
+    "ACCESS_DENIED": "조회 권한이 없습니다.",
+    "OBJECT_NOT_FOUND": "요청한 자료를 찾을 수 없습니다.",
     "INVALID_QUERY": "쿼리를 입력해주세요.",
     "INVALID_REQUEST": "요청 형식이 올바르지 않습니다.",
     "WORKFLOW_UNAVAILABLE": "분석 서비스를 사용할 수 없습니다.",
