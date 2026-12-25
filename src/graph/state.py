@@ -1,4 +1,3 @@
-# src/graph/state.py
 """
 LangGraph에서 사용될 공유 State 정의
 CPU 환경에 최적화된 가벼운 구조로 설계
@@ -34,6 +33,17 @@ class GraphState(TypedDict):
     error: Optional[str] = None        # 에러 발생 시 메시지
     execution_time: Optional[float] = None
 
+    # A03: 단계별 수신·판정·설명 상태. 유효 0건 / 불완전 / 판정 불가 / 확인 필요를 분리한다.
+    analysis_status: Optional[str] = None     # complete | empty | partial | unavailable | pending
+    ingest_status: Optional[str] = None       # accepted | pending | processed | quarantined
+    detection_status: Optional[str] = None    # pending | complete | partial | unavailable
+    explanation_status: Optional[str] = None  # not_requested | queued | running | ready | failed
+    error_code: Optional[str] = None
+    result_count: Optional[int] = None
+    detection_result: Optional[Dict[str, Any]] = None
+    public_evidence: Optional[List[Dict[str, Any]]] = None
+    warnings: Optional[List[str]] = None
+
 
 # Helper 함수 (상태 초기화용)
 def create_initial_state(user_query: str) -> GraphState:
@@ -50,4 +60,13 @@ def create_initial_state(user_query: str) -> GraphState:
         "final_response": "",
         "error": None,
         "execution_time": None,
+        "analysis_status": None,
+        "ingest_status": None,
+        "detection_status": None,
+        "explanation_status": "not_requested",
+        "error_code": None,
+        "result_count": None,
+        "detection_result": None,
+        "public_evidence": None,
+        "warnings": [],
     }

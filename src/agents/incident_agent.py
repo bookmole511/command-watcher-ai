@@ -10,6 +10,7 @@ IncidentAgent - 인시던트 조사 및 근본원인 분석 (RCA)
 
 from __future__ import annotations
 
+import numbers
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -31,7 +32,7 @@ class TimelineEvent(BaseModel):
     timestamp: str
     user_name: str
     command: str
-    exit_code: int
+    exit_code: Optional[int] = None
     client_ip: Optional[str] = None
     session_id: Optional[str] = None
     current_dir: Optional[str] = None
@@ -123,15 +124,25 @@ LIMIT {limit}
 # =============================================================================
 # 분석 로직
 # =============================================================================
+def _parse_timeline_exit_code(value: Any) -> Optional[int]:
+    """Accept a real int or null. bool and floats are not exit codes."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError("exit_code must be an integer or null")
+    return int(value)
+
+
 def _build_timeline(rows: List[Dict[str, Any]]) -> List[TimelineEvent]:
     events: List[TimelineEvent] = []
     for r in rows:
+        exit_code = _parse_timeline_exit_code(r.get("exit_code", None))
         events.append(
             TimelineEvent(
                 timestamp=str(r.get("timestamp", "")),
                 user_name=str(r.get("user_name", "")),
                 command=str(r.get("command", "")),
-                exit_code=int(r.get("exit_code", 0) or 0),
+                exit_code=exit_code,
                 client_ip=r.get("client_ip"),
                 session_id=r.get("session_id"),
                 current_dir=r.get("current_dir"),
@@ -289,17 +300,27 @@ class IncidentAgent:
         if self.chroma_tool is None:
             raise RuntimeError("IncidentAgent: chroma_tool이 초기화되지 않았습니다. 서버를 재시작하세요.")
 
-        # 1. MySQL 타임라인 수집
+        # 1. MySQL 타임라인 수집. 실패를 0건으로 바꾸지 않는다.
         timeline_sql = _build_timeline_sql(ctx)
         timeline_rows = self.mysql_tool.invoke({"sql_query": timeline_sql})
-        timeline_data = timeline_rows.get("data", []) if timeline_rows.get("success") else []
+        mysql_failed = (
+            not isinstance(timeline_rows, dict) or timeline_rows.get("success") is False
+        )
+        timeline_data = [] if mysql_failed else (timeline_rows.get("data") or [])
 
         timeline = _build_timeline(timeline_data)
 
         # 2. Chroma 의미 검색 (인시던트 주변 컨텍스트)
+        chroma_failed = False
         try:
             chroma_result = self.chroma_tool.invoke({"query": query, "top_k": 8})
         except Exception:
+            chroma_result = []
+            chroma_failed = True
+        if isinstance(chroma_result, list) and any(
+            isinstance(item, dict) and item.get("error") for item in chroma_result
+        ):
+            chroma_failed = True
             chroma_result = []
 
         # 3. 분석 수행
@@ -333,16 +354,37 @@ class IncidentAgent:
         # State 저장
         payload = result.model_dump() if hasattr(result, "model_dump") else result.dict()
 
+        if mysql_failed:
+            analysis_status = "unavailable"
+            error_code = "QUERY_SOURCE_UNAVAILABLE"
+            final_report = "로그 조회에 실패해 인시던트 타임라인을 확인할 수 없습니다."
+        elif chroma_failed:
+            analysis_status = "partial"
+            error_code = "PARTIAL_SIGNALS"
+        elif not timeline:
+            analysis_status = "empty"
+            error_code = None
+        else:
+            analysis_status = "complete"
+            error_code = None
+
         state.setdefault("tool_results", {})["incident"] = {
-            "params": ctx,
+            "params": {k: v for k, v in ctx.items() if k != "keywords"},
+            "mysql": {"success": not mysql_failed, "row_count": 0 if mysql_failed else len(timeline_data)},
             "timeline_count": len(timeline),
-            "chroma_hits": len(chroma_result) if isinstance(chroma_result, list) else 0,
+            "chroma_hits": 0 if chroma_failed else (len(chroma_result) if isinstance(chroma_result, list) else 0),
+            "chroma_failed": chroma_failed,
             "structured_result": payload,
         }
 
         state["incident_result"] = payload
         state["structured_response"] = {"incident": payload}
         state["final_response"] = final_report
+        state["analysis_status"] = analysis_status
+        state["error_code"] = error_code
+        state["result_count"] = len(timeline)
+        if mysql_failed:
+            state["error"] = "QUERY_SOURCE_UNAVAILABLE"
 
         state.setdefault("messages", []).append(AIMessage(content=final_report))
 

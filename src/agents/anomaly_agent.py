@@ -85,6 +85,14 @@ class AnomalyAgent:
             {"sql_query": _session_risk_sql(days=days, user_name=user_name)}
         )
 
+        source_failures = [
+            bool(isinstance(detection_result, dict) and detection_result.get("error")),
+            not isinstance(user_risk_result, dict) or user_risk_result.get("success") is False,
+            not isinstance(command_result, dict) or command_result.get("success") is False,
+            not isinstance(session_result, dict) or session_result.get("success") is False,
+        ]
+        failed_sources = sum(1 for failed in source_failures if failed)
+
         structured_result = _build_result(
             detection_result=detection_result,
             user_risk_result=user_risk_result,
@@ -102,9 +110,30 @@ class AnomalyAgent:
             "structured_result": json_safe(result_payload),
         }
         state["structured_response"] = result_payload
-        # 사용자에게는 읽기 쉬운 자연어 보고서 제공
-        # (상세 JSON 데이터는 structured_response + tool_results["anomaly"]에 보관)
-        state["final_response"] = _format_anomaly_for_user(structured_result)
+        if failed_sources == 4:
+            state["analysis_status"] = "unavailable"
+            state["error_code"] = "DETECTION_UNAVAILABLE"
+            state["error"] = "DETECTION_UNAVAILABLE"
+            result_payload["anomaly_score"] = None
+            state["structured_response"] = result_payload
+            state["final_response"] = "탐지 판정을 완료하지 못했습니다."
+        elif failed_sources:
+            state["analysis_status"] = "partial"
+            state["error_code"] = "PARTIAL_SIGNALS"
+            result_payload["anomaly_score"] = None
+            state["structured_response"] = result_payload
+            state["final_response"] = _format_anomaly_for_user(structured_result)
+        elif (
+            not structured_result.top_anomalous_users
+            and not structured_result.top_anomalous_commands
+            and not structured_result.suspicious_sessions
+        ):
+            state["analysis_status"] = "empty"
+            state["result_count"] = 0
+            state["final_response"] = _format_anomaly_for_user(structured_result)
+        else:
+            state["analysis_status"] = "complete"
+            state["final_response"] = _format_anomaly_for_user(structured_result)
         state.setdefault("messages", []).append(
             AIMessage(content=state["final_response"])
         )
@@ -228,7 +257,7 @@ def _summary(
     suspicious_sessions: List[Dict[str, Any]],
 ) -> str:
     if detection_result.get("error"):
-        return f"Anomaly analysis failed: {detection_result['error']}"
+        return "Anomaly analysis could not be completed because a required signal was unavailable."
 
     if "Not enough data" in str(detection_result.get("message", "")):
         return "Not enough user-level history is available to run reliable anomaly detection."

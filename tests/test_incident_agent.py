@@ -2,6 +2,7 @@ import unittest
 
 from src.agents.incident_agent import (
     IncidentAgent,
+    _build_timeline,
     _build_timeline_sql,
     _parse_incident_context,
 )
@@ -58,6 +59,20 @@ class IncidentAgentTests(unittest.TestCase):
         self.assertIn("hacker 관련 의심 인시던트", result["final_response"])
         self.assertIn("malicious.com", result["final_response"])
         self.assertNotIn("Unknown user", result["final_response"])
+
+    def test_timeline_exit_code_requires_real_int(self):
+        base = {
+            "timestamp": "2026-05-26 15:20:07",
+            "user_name": "hacker",
+            "command": "curl example",
+        }
+        accepted = _build_timeline([{**base, "exit_code": 1}, {**base, "exit_code": None}])
+        self.assertEqual(accepted[0].exit_code, 1)
+        self.assertIsNone(accepted[1].exit_code)
+        for bad in (True, False, 1.5, 1.0, "1"):
+            with self.subTest(exit_code=bad):
+                with self.assertRaises(ValueError):
+                    _build_timeline([{**base, "exit_code": bad}])
 
 
 if __name__ == "__main__":
