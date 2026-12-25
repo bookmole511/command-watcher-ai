@@ -1,7 +1,8 @@
-"""D01 secured API shell. D03 will provide the scoped analysis executor."""
+"""D01/D02 secured API shell. D03 will provide the scoped analysis executor."""
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from threading import Lock
 from typing import Any, Protocol
 import time
@@ -10,12 +11,17 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src.api.access import AccessFailure, AccessStore
 from src.api.access_router import LoginLimiter, create_access_router, repository_for
 from src.api.contracts import build_public_error_response, build_query_compat_response
+from src.api.investigation_router import create_investigation_router
 from src.access.repository import ScopedRepository
+
+TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
+STATIC = Path(__file__).resolve().parent / "static"
 
 
 class ScopedAnalysisExecutor(Protocol):
@@ -38,11 +44,12 @@ ERRORS={
     "RATE_LIMITED":"Too many requests. Try again later.",
     "ACCESS_STORE_UNAVAILABLE":"Access service unavailable.",
     "WORKFLOW_UNAVAILABLE":"Scoped analysis unavailable.",
+    "PRECONDITION_FAILED":"The resource version is stale.",
 }
 
 
 def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnalysisExecutor|None=None):
-    app=FastAPI(title="Command Watcher AI")
+    app=FastAPI(title="Command Watcher AI", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.access_store=access_store
     app.state.access_lock=Lock()
     app.state.login_limiter=LoginLimiter()
@@ -55,11 +62,22 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
         response.headers["Cache-Control"]="no-store"
         response.headers["X-Content-Type-Options"]="nosniff"
         response.headers["X-Request-ID"]=request.state.request_id
+        response.headers["Content-Security-Policy"]=(
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self'; connect-src 'self'; font-src 'self'; "
+            "object-src 'none'; base-uri 'none'; form-action 'self'"
+        )
+        response.headers["Referrer-Policy"]="no-referrer"
         return response
 
     def error_response(request,code,status,execution_time=0.0):
         headers={"Cache-Control":"no-store","X-Request-ID":request.state.request_id,
-                 "X-Content-Type-Options":"nosniff"}
+                 "X-Content-Type-Options":"nosniff",
+                 "Content-Security-Policy":(
+                     "default-src 'self'; script-src 'self'; style-src 'self'; "
+                     "img-src 'self'; connect-src 'self'; font-src 'self'; "
+                     "object-src 'none'; base-uri 'none'; form-action 'self'"),
+                 "Referrer-Policy":"no-referrer"}
         if status==401: headers["WWW-Authenticate"]="Bearer"
         if status==429: headers["Retry-After"]="60"
         if request.url.path=="/query":
@@ -81,8 +99,9 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request,exc: HTTPException):
-        code={401:"AUTH_REQUIRED",403:"ACCESS_DENIED",404:"OBJECT_NOT_FOUND",422:"INVALID_REQUEST",
-              503:"WORKFLOW_UNAVAILABLE"}.get(exc.status_code,"INVALID_QUERY" if exc.status_code==400 else "INTERNAL_ERROR")
+        code={401:"AUTH_REQUIRED",403:"ACCESS_DENIED",404:"OBJECT_NOT_FOUND",412:"PRECONDITION_FAILED",
+              422:"INVALID_REQUEST",503:"WORKFLOW_UNAVAILABLE"}.get(
+                  exc.status_code,"INVALID_QUERY" if exc.status_code==400 else "INTERNAL_ERROR")
         return error_response(request,code,exc.status_code)
 
     @app.exception_handler(Exception)
@@ -93,10 +112,8 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
 
     @app.get("/",response_class=HTMLResponse)
     def home():
-        # The old page stores raw history in browser localStorage and has no
-        # authenticated UI. D02 replaces it. Do not expose that old UI here.
-        return HTMLResponse("<h1>Command Watcher AI</h1><p>Authenticated API enabled. "
-                            "The authenticated analyst UI will be provided in D02.</p>")
+        # D02 authenticated UI. The legacy localStorage/CDN page is not served.
+        return HTMLResponse((TEMPLATES / "index.html").read_text(encoding="utf-8"))
 
     @app.post("/query")
     def query(body: QueryRequest,request: Request):
@@ -123,6 +140,8 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
             return error_response(request,"INTERNAL_ERROR",503,round(time.monotonic()-start,2))
 
     app.include_router(create_access_router())
+    app.include_router(create_investigation_router())
+    app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
     return app
 
 
