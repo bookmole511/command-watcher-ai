@@ -131,6 +131,10 @@ _SECRET_RE = re.compile(
     r"(password\s*=|api[_-]?key\s*=|secret\s*=|token\s*=|BEGIN (RSA |OPENSSH )?PRIVATE KEY)",
     re.IGNORECASE,
 )
+_SCORE_CLAIM_RE = re.compile(
+    r"(준수\s*점수|compliance[_\s-]*score)\s*[:=]?\s*\d+(?:\.\d+)?",
+    re.IGNORECASE,
+)
 
 
 def _utf8_len(value: str) -> int:
@@ -989,14 +993,24 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
         error_code = error_code or "DETECTION_UNAVAILABLE"
     elif explicit == "unavailable":
         status = "unavailable"
-    elif explicit == "pending" or detection_mapped == "pending":
+    elif (
+        explicit == "pending"
+        or detection_mapped == "pending"
+        or graph_detection_status == "pending"
+    ):
+        # Top-level detection_status=pending must not collapse into complete.
         status = "pending"
     elif failed_tools and succeeded_tools:
         # Explicit complete must not hide partial tool failures or keep a fake score.
         status = "partial"
         error_code = error_code or "PARTIAL_SIGNALS"
         warnings.append("PARTIAL_SIGNALS")
-    elif detection_mapped == "partial" or explicit == "partial":
+    elif (
+        detection_mapped == "partial"
+        or explicit == "partial"
+        or graph_detection_status == "partial"
+    ):
+        # Top-level detection_status=partial must not collapse into complete.
         status = "partial"
         error_code = error_code or "PARTIAL_SIGNALS"
     elif explicit in {"complete", "empty"}:
@@ -1067,30 +1081,44 @@ def _public_response_text(state: Mapping[str, Any], classified: Mapping[str, Any
     if status == "empty" and (not raw or looks_like_internal_leak(str(raw))):
         return PUBLIC_ERROR_MESSAGES["EMPTY_RESULT"]
     if status == "pending":
+        if _SCORE_CLAIM_RE.search(str(raw)):
+            return PUBLIC_ERROR_MESSAGES["DETECTION_PENDING"]
         return sanitize_public_text(
             raw, fallback=PUBLIC_ERROR_MESSAGES["DETECTION_PENDING"]
         ) or PUBLIC_ERROR_MESSAGES["DETECTION_PENDING"]
     if status == "partial":
+        if _SCORE_CLAIM_RE.search(str(raw)):
+            return PUBLIC_ERROR_MESSAGES["PARTIAL_SIGNALS"]
         safe = sanitize_public_text(raw, fallback=PUBLIC_ERROR_MESSAGES["PARTIAL_SIGNALS"])
         return safe or PUBLIC_ERROR_MESSAGES["PARTIAL_SIGNALS"]
     fallback = "응답을 생성할 수 없습니다."
     return sanitize_public_text(raw, fallback=fallback) or fallback
 
 
+def _null_confirmed_scores(value: Any, status: AnalysisStatus, *, depth: int = 0) -> Any:
+    """Clear confirmed compliance scores from public payloads when work is incomplete."""
+    if status == "complete" or depth > 12:
+        return value
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for raw_key, item in value.items():
+            key = str(raw_key)
+            if key == "compliance_score":
+                cleaned[key] = None
+            elif key == "anomaly_score" and status in {"unavailable", "pending"}:
+                cleaned[key] = None
+            else:
+                cleaned[key] = _null_confirmed_scores(item, status, depth=depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [_null_confirmed_scores(item, status, depth=depth + 1) for item in value]
+    return value
+
+
 def _null_scores_in_structured(structured: Any, status: AnalysisStatus) -> Any:
-    if status == "complete" or not isinstance(structured, Mapping):
+    if status == "complete":
         return structured
-    cleaned = dict(structured)
-    if "compliance_score" in cleaned:
-        cleaned["compliance_score"] = None
-    nested = cleaned.get("compliance")
-    if isinstance(nested, Mapping):
-        nested_clean = dict(nested)
-        nested_clean["compliance_score"] = None
-        cleaned["compliance"] = nested_clean
-    if "anomaly_score" in cleaned and status in {"unavailable", "pending"}:
-        cleaned["anomaly_score"] = None
-    return cleaned
+    return _null_confirmed_scores(structured, status)
 
 
 def build_query_compat_response(
@@ -1125,7 +1153,10 @@ def build_query_compat_response(
         intent=str(state.get("intent") or "unknown"),
         response=_public_response_text(state, classified),
         execution_time=execution_time,
-        tool_results=sanitize_public_payload(state.get("tool_results")),
+        tool_results=_null_confirmed_scores(
+            sanitize_public_payload(state.get("tool_results")),
+            status,
+        ),
         structured_response=sanitize_public_payload(
             _null_scores_in_structured(state.get("structured_response"), status)
         ),

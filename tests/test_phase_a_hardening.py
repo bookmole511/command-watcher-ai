@@ -171,6 +171,7 @@ class StatusPrecedenceHardeningTests(unittest.TestCase):
                         "high_risk": {"success": True, "row_count": 1},
                         "failed_commands": {"success": False, "row_count": 0},
                         "user_stats": {"success": True, "row_count": 1},
+                        "structured_result": {"compliance_score": 100, "summary": "ok"},
                     }
                 },
             },
@@ -181,6 +182,47 @@ class StatusPrecedenceHardeningTests(unittest.TestCase):
         self.assertIsNone(payload["compliance_score"])
         nested = (payload.get("structured_response") or {}).get("compliance") or {}
         self.assertIsNone(nested.get("compliance_score"))
+        self.assertNotIn("준수 점수 100", payload.get("response") or "")
+        self.assertNotIn("100", payload.get("response") or "")
+        tool_score = (
+            ((payload.get("tool_results") or {}).get("compliance") or {})
+            .get("structured_result")
+            or {}
+        ).get("compliance_score")
+        self.assertIsNone(tool_score)
+        self.assertNotEqual(tool_score, 100)
+
+    def test_complete_plus_partial_or_pending_detection_status_is_not_complete(self):
+        for detection_status, expected_status in (
+            ("partial", "partial"),
+            ("pending", "pending"),
+        ):
+            with self.subTest(detection_status=detection_status):
+                classified = classify_graph_state(
+                    _complete_query_state(
+                        intent="anomaly",
+                        detection_status=detection_status,
+                        structured_response={"compliance_score": 100},
+                    )
+                )
+                self.assertEqual(classified["status"], expected_status)
+                self.assertNotEqual(classified["status"], "complete")
+                self.assertEqual(classified["http_status"], 200)
+                self.assertTrue(classified["success"])
+                self.assertIsNone(classified["compliance_score"])
+                self.assertEqual(classified["stages"].detection_status, detection_status)
+
+                payload, http_status = build_query_compat_response(
+                    _complete_query_state(
+                        intent="anomaly",
+                        detection_status=detection_status,
+                    ),
+                    execution_time=0.1,
+                )
+                self.assertEqual(http_status, 200)
+                self.assertEqual(payload["status"], expected_status)
+                self.assertNotEqual(payload["status"], "complete")
+                self.assertEqual(payload["detection_status"], detection_status)
 
     def test_malformed_detection_result_does_not_become_complete(self):
         malformed_payloads = (
