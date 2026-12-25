@@ -38,7 +38,7 @@ def main(argv=None):
         engine = configured_engine()
         if args.action == "init":
             auth_metadata.create_all(engine)
-            print("Watcher authentication schema initialized.")
+            print("Watcher authentication and case schema initialized.")
             return 0
         store = AccessStore(engine)
         if args.action == "create-user":

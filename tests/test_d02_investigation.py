@@ -1,0 +1,341 @@
+"""D02 alert triage, case registration, scope isolation and UI safety."""
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import os
+import tempfile
+import threading
+import unittest
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event, insert, select, update
+
+from src.access.schema import (
+    AUTH_SCHEMA, alert_events, alerts, auth_metadata, case_evidence, detections,
+    event_metadata, events, rule_hits,
+)
+from src.api.access import AccessStore
+from src.api.main import create_app
+
+PASSWORD = "synthetic test password"
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+ROOT = Path(__file__).resolve().parents[1]
+XSS = '<img src=x onerror=alert(1)><script>alert(1)</script>'
+
+
+class D02InvestigationTests(unittest.TestCase):
+    def setUp(self):
+        # File-backed SQLite so concurrent PATCH uses separate connections.
+        # In-memory StaticPool shares one connection and is not thread-safe.
+        handle, self._db_path = tempfile.mkstemp(suffix=".sqlite")
+        os.close(handle)
+        self.engine = create_engine(
+            "sqlite:///" + self._db_path,
+            connect_args={"check_same_thread": False, "timeout": 30},
+            execution_options={"schema_translate_map": {AUTH_SCHEMA: None}})
+
+        @event.listens_for(self.engine, "connect")
+        def _sqlite_pragmas(dbapi_conn, _record):
+            dbapi_conn.execute("PRAGMA foreign_keys=ON")
+            dbapi_conn.execute("PRAGMA journal_mode=WAL")
+            dbapi_conn.execute("PRAGMA busy_timeout=30000")
+
+        auth_metadata.create_all(self.engine)
+        event_metadata.create_all(self.engine)
+        self.now = NOW
+        self.store = AccessStore(self.engine, clock=lambda: self.now, session_seconds=60)
+        self.alice = self.store.create_user("alice", PASSWORD)
+        self.bob = self.store.create_user("bob", PASSWORD)
+        self.carol = self.store.create_user("carol", PASSWORD)
+        self.g_alice_analyst = self.store.grant(
+            self.alice, scope_id="a", host_id="h1", actor_id="x", role="analyst")
+        self.store.grant(self.alice, scope_id="a", host_id="h1", actor_id="x", role="assigner")
+        self.store.grant(self.alice, scope_id="a", host_id="h1", actor_id="x", role="investigator")
+        self.store.grant(self.bob, scope_id="b", host_id=None, actor_id=None, role="analyst")
+        self.store.grant(self.bob, scope_id="b", host_id=None, actor_id=None, role="assigner")
+        self.store.grant(self.bob, scope_id="b", host_id=None, actor_id=None, role="investigator")
+        self.store.grant(self.carol, scope_id="a", host_id="h2", actor_id="y", role="analyst")
+        self.store.grant(self.carol, scope_id="a", host_id="h2", actor_id="y", role="investigator")
+        self._seed_duplicate_alert()
+        self._seed_adjacent_and_foreign()
+        self.client = TestClient(create_app(self.store), raise_server_exceptions=False)
+        self.addCleanup(self.engine.dispose)
+        self.addCleanup(self.client.close)
+        def _cleanup_db():
+            for suffix in ("", "-wal", "-shm"):
+                path = self._db_path + suffix
+                if os.path.exists(path):
+                    os.unlink(path)
+        self.addCleanup(_cleanup_db)
+
+    def _event(self, conn, *, event_id, scope, host, actor, session, source, occurred):
+        conn.execute(insert(events).values(
+            event_id=event_id, scope_id=scope, host_id=host, actor_id=actor, actor_name=actor,
+            session_id=session, source_event_id=source, collector_id="c1",
+            occurred_at=occurred, received_at=occurred, command_redacted="useradd -m bob",
+            command_representation="argv", argv_redacted=["useradd", "-m", "bob"],
+            ingest_status="processed", exit_code=0))
+
+    def _alert_bundle(self, conn, *, scope, event_id, detection_id, alert_id, publication,
+                      grouping, severity="High"):
+        if conn.scalar(select(detections.c.detection_id).where(
+                detections.c.scope_id == scope, detections.c.detection_id == detection_id)) is None:
+            conn.execute(insert(detections).values(
+                scope_id=scope, detection_id=detection_id, event_id=event_id, generation="g-1",
+                rule_version="1", status="complete", score=0.91, decision="alert",
+                rule_ids=["POL-020"], missing_signals=[], evidence_ids=[event_id],
+                created_at=NOW.replace(tzinfo=None)))
+        existing = conn.scalar(select(alerts.c.alert_id).where(
+            alerts.c.scope_id == scope, alerts.c.publication_key == publication))
+        if existing is None:
+            conn.execute(insert(alerts).values(
+                scope_id=scope, alert_id=alert_id, severity=severity, state="open",
+                lock_version=1, grouping_key=grouping, publication_key=publication,
+                created_at=NOW.replace(tzinfo=None), updated_at=NOW.replace(tzinfo=None)))
+            existing = alert_id
+        link = conn.scalar(select(alert_events.c.detection_id).where(
+            alert_events.c.scope_id == scope, alert_events.c.alert_id == existing,
+            alert_events.c.detection_id == detection_id))
+        if link is None:
+            conn.execute(insert(alert_events).values(
+                scope_id=scope, alert_id=existing, detection_id=detection_id,
+                created_at=NOW.replace(tzinfo=None)))
+        hit_id = "hit-" + detection_id
+        if conn.scalar(select(rule_hits.c.rule_hit_id).where(
+                rule_hits.c.scope_id == scope, rule_hits.c.rule_hit_id == hit_id)) is None:
+            conn.execute(insert(rule_hits).values(
+                scope_id=scope, rule_hit_id=hit_id, event_id=event_id,
+                rule_id="POL-020", rule_version="1", severity=severity, source="detection",
+                created_at=NOW.replace(tzinfo=None)))
+        return existing
+
+    def _seed_duplicate_alert(self):
+        occurred = NOW.replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            # Retransmission of the same source keeps one event, detection and alert.
+            self._event(conn, event_id="evt-dup", scope="a", host="h1", actor="x",
+                        session="s-1", source="src-dup", occurred=occurred)
+            first = self._alert_bundle(conn, scope="a", event_id="evt-dup",
+                                       detection_id="det-dup", alert_id="al-dup",
+                                       publication="pub.evt-dup.g-1", grouping="grp.evt-dup")
+            second = self._alert_bundle(conn, scope="a", event_id="evt-dup",
+                                        detection_id="det-dup", alert_id="al-dup-again",
+                                        publication="pub.evt-dup.g-1", grouping="grp.evt-dup")
+            self.assertEqual(first, second)
+            self.assertEqual(conn.scalar(select(alerts.c.alert_id).where(
+                alerts.c.publication_key == "pub.evt-dup.g-1")), "al-dup")
+
+    def _seed_adjacent_and_foreign(self):
+        later = (NOW + timedelta(minutes=1)).replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            self._event(conn, event_id="evt-adj", scope="a", host="h2", actor="y",
+                        session="s-2", source="src-adj", occurred=later)
+            self._alert_bundle(conn, scope="a", event_id="evt-adj", detection_id="det-adj",
+                               alert_id="al-adj", publication="pub.evt-adj.g-1",
+                               grouping="grp.evt-adj", severity="Medium")
+            self._event(conn, event_id="evt-b", scope="b", host="h1", actor="x",
+                        session="s-b", source="src-b", occurred=NOW.replace(tzinfo=None))
+            self._alert_bundle(conn, scope="b", event_id="evt-b", detection_id="det-b",
+                               alert_id="al-b", publication="pub.evt-b.g-1",
+                               grouping="grp.evt-b")
+            # Same alert_id in another scope must not resolve across tenants.
+            self._event(conn, event_id="evt-dup", scope="b", host="h1", actor="x",
+                        session="s-b2", source="src-dup-b", occurred=NOW.replace(tzinfo=None))
+            self._alert_bundle(conn, scope="b", event_id="evt-dup", detection_id="det-dup-b",
+                               alert_id="al-dup", publication="pub.evt-dup-b.g-1",
+                               grouping="grp.evt-dup-b")
+
+    def login(self, name="alice"):
+        response = self.client.post("/api/v2/auth/login", json={"username": name, "password": PASSWORD})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["access_token"]
+
+    def headers(self, token):
+        return {"Authorization": "Bearer " + token}
+
+    def test_e2e_duplicate_event_single_alert_triage_and_case(self):
+        token = self.login()
+        h = self.headers(token)
+        listed = self.client.get("/api/v2/alerts", headers=h)
+        self.assertEqual(listed.status_code, 200, listed.text)
+        ids = [item["alert_id"] for item in listed.json()["items"]]
+        self.assertEqual(ids, ["al-dup"])
+        self.assertEqual(listed.json()["total"], 1)
+        detail = self.client.get("/api/v2/alerts/al-dup", headers=h)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        body = detail.json()
+        self.assertEqual(body["version"], 1)
+        self.assertEqual(detail.headers["etag"], '"1"')
+        self.assertEqual(len(body["evidence"]), 1)
+        self.assertEqual(body["evidence"][0]["event"]["event_id"], "evt-dup")
+        self.assertEqual(body["evidence"][0]["detection"]["generation"], "g-1")
+        self.assertEqual(body["evidence"][0]["rule_hits"][0]["rule_id"], "POL-020")
+        patched = self.client.patch("/api/v2/alerts/al-dup", headers={**h, "If-Match": '"1"'},
+                                    json={"status": "investigating", "notes": "checked " + XSS})
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()["state"], "investigating")
+        self.assertEqual(patched.json()["version"], 2)
+        created = self.client.post("/api/v2/cases", headers=h, json={
+            "alert_id": "al-dup", "title": "Duplicate useradd", "summary": "synthetic demo"})
+        self.assertEqual(created.status_code, 201, created.text)
+        case = created.json()
+        self.assertEqual(len(case["evidence"]), 1)
+        snapshot = case["evidence"][0]["snapshot"]
+        self.assertEqual(snapshot["event"]["event_id"], "evt-dup")
+        self.assertEqual(snapshot["detection"]["detection_id"], "det-dup")
+        self.assertNotIn("evt-adj", str(snapshot))
+        with self.engine.begin() as conn:
+            conn.execute(update(events).where(events.c.event_id == "evt-dup",
+                                              events.c.scope_id == "a").values(
+                command_redacted="mutated after snapshot"))
+        reread = self.client.get("/api/v2/cases/" + case["case_id"], headers=h)
+        self.assertEqual(reread.status_code, 200, reread.text)
+        self.assertEqual(reread.json()["evidence"][0]["snapshot"]["event"]["command_redacted"],
+                         "useradd -m bob")
+        listed_cases = self.client.get("/api/v2/cases", headers=h)
+        self.assertEqual(listed_cases.json()["total"], 1)
+
+    def test_stale_and_concurrent_patch_returns_412(self):
+        token = self.login()
+        h = self.headers(token)
+        first = self.client.patch("/api/v2/alerts/al-dup", headers=h,
+                                  json={"expected_version": 1, "status": "assigned"})
+        self.assertEqual(first.status_code, 200, first.text)
+        stale = self.client.patch("/api/v2/alerts/al-dup", headers={**h, "If-Match": '"1"'},
+                                  json={"status": "investigating"})
+        self.assertEqual(stale.status_code, 412, stale.text)
+        self.assertEqual(stale.json()["code"], "PRECONDITION_FAILED")
+        missing = self.client.patch("/api/v2/alerts/al-dup", headers=h, json={"status": "resolved"})
+        self.assertEqual(missing.status_code, 422)
+
+        results = []
+
+        def worker():
+            response = self.client.patch("/api/v2/alerts/al-dup", headers=h,
+                                         json={"expected_version": 2, "status": "investigating"})
+            results.append(response.status_code)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(results), [200, 412])
+
+    def test_scope_auth_isolation_and_revocation(self):
+        alice = self.headers(self.login("alice"))
+        bob = self.headers(self.login("bob"))
+        carol = self.headers(self.login("carol"))
+        self.assertEqual(self.client.get("/api/v2/alerts").status_code, 401)
+        self.assertEqual({item["alert_id"] for item in self.client.get("/api/v2/alerts", headers=bob).json()["items"]},
+                         {"al-b", "al-dup"})
+        self.assertEqual(self.client.get("/api/v2/alerts/al-dup", headers=bob).json()["scope_id"], "b")
+        self.assertEqual(self.client.get("/api/v2/alerts/al-dup?scope_id=a", headers=bob).status_code, 404)
+        self.assertEqual(self.client.get("/api/v2/alerts/al-adj", headers=alice).status_code, 404)
+        self.assertEqual(self.client.get("/api/v2/alerts?scope_id=b", headers=alice).json()["items"], [])
+        self.assertEqual(self.client.get("/api/v2/alerts", headers=carol).json()["items"][0]["alert_id"], "al-adj")
+        self.assertEqual(self.client.patch("/api/v2/alerts/al-b", headers=alice,
+                                           json={"expected_version": 1, "status": "assigned"}).status_code, 404)
+        self.assertEqual(self.client.patch("/api/v2/alerts/al-adj", headers=carol,
+                                           json={"expected_version": 1, "status": "assigned"}).status_code, 403)
+        self.assertEqual(self.client.post("/api/v2/cases", headers=alice, json={
+            "alert_id": "al-b", "title": "cross", "summary": "no"}).status_code, 404)
+        self.assertEqual(self.client.post("/api/v2/cases", headers=carol, json={
+            "alert_id": "al-dup", "title": "cross", "summary": "no"}).status_code, 404)
+        created = self.client.post("/api/v2/cases", headers=alice, json={
+            "alert_id": "al-dup", "title": "owned", "summary": "ok"})
+        self.assertEqual(created.status_code, 201, created.text)
+        case_id = created.json()["case_id"]
+        self.assertEqual(self.client.get("/api/v2/cases/" + case_id, headers=bob).status_code, 404)
+        self.assertEqual(self.client.get("/api/v2/cases", headers=bob).json()["total"], 0)
+        token = self.login("alice")
+        self.store.revoke_grant(self.g_alice_analyst)
+        # Remaining assigner/investigator grants still cover host h1 actor x.
+        self.assertEqual(self.client.get("/api/v2/alerts/al-dup", headers=self.headers(token)).status_code, 200)
+        for grant_id in self._alice_grants():
+            self.store.revoke_grant(grant_id)
+        self.assertEqual(self.client.get("/api/v2/alerts", headers=self.headers(token)).status_code, 403)
+        self.assertEqual(self.client.get("/api/v2/cases/" + case_id, headers=self.headers(token)).status_code, 403)
+        token = self.login("alice")
+        self.store.set_enabled(self.alice, False)
+        self.assertEqual(self.client.get("/api/v2/alerts/al-dup", headers=self.headers(token)).status_code, 401)
+        self.store.set_enabled(self.alice, True)
+        self.assertEqual(self.client.get("/api/v2/alerts/al-dup", headers=self.headers(token)).status_code, 401)
+
+    def _alice_grants(self):
+        from src.access.schema import grants
+        with self.engine.connect() as conn:
+            return list(conn.scalars(select(grants.c.grant_id).where(
+                grants.c.user_id == self.alice, grants.c.enabled.is_(True))))
+
+    def test_adjacent_different_actor_host_session_are_not_auto_linked(self):
+        token = self.login("alice")
+        created = self.client.post("/api/v2/cases", headers=self.headers(token), json={
+            "alert_id": "al-dup", "title": "isolated", "summary": "AT-09"})
+        self.assertEqual(created.status_code, 201, created.text)
+        event_ids = {item["event_id"] for item in created.json()["evidence"]}
+        self.assertEqual(event_ids, {"evt-dup"})
+        listed = self.client.get("/api/v2/alerts", headers=self.headers(token)).json()
+        self.assertEqual({item["alert_id"] for item in listed["items"]}, {"al-dup"})
+
+    def test_ui_has_no_cdn_history_debug_or_raw_xss_vectors(self):
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        html = home.text
+        for blob in (html, (ROOT / "templates" / "index.html").read_text(encoding="utf-8"),
+                     (ROOT / "src" / "api" / "static" / "app.js").read_text(encoding="utf-8"),
+                     (ROOT / "src" / "api" / "static" / "sanitize.js").read_text(encoding="utf-8")):
+            self.assertNotIn("cdn.", blob.lower())
+            self.assertNotIn("https://", blob.lower())
+            self.assertNotIn("http://", blob.lower())
+            self.assertNotIn("localStorage", blob)
+            self.assertNotIn("indexedDB", blob)
+            self.assertNotIn("tool_results", blob)
+            self.assertNotIn("debug-json", blob)
+        app_js = (ROOT / "src" / "api" / "static" / "app.js").read_text(encoding="utf-8")
+        sanitize = (ROOT / "src" / "api" / "static" / "sanitize.js").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", app_js)
+        self.assertNotIn("innerHTML", sanitize)
+        self.assertIn("textContent", app_js)
+        self.assertIn("clearSessionUi", app_js)
+        self.assertIn('id="session-actions"', html)
+        self.assertIn("hidden", html)
+        self.assertIn("escapeText", sanitize)
+        self.assertIn("setSafeMarkdown", sanitize)
+        token = self.login()
+        patched = self.client.patch("/api/v2/alerts/al-dup", headers={
+            **self.headers(token), "If-Match": '"1"'},
+            json={"status": "assigned", "notes": XSS})
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()["notes"], XSS)
+        detail = self.client.get("/api/v2/alerts/al-dup", headers=self.headers(token))
+        self.assertEqual(detail.json()["notes"], XSS)
+        self.assertNotIn("<script>", home.text)
+        self.assertNotIn(XSS, home.text)
+        css = self.client.get("/static/app.css")
+        js = self.client.get("/static/sanitize.js")
+        self.assertEqual(css.status_code, 200)
+        self.assertEqual(js.status_code, 200)
+        self.assertIn("default-src 'self'", home.headers.get("content-security-policy", ""))
+        # Query safety from D01 remains: authenticated /query has no unscoped fallback.
+        query = self.client.post("/query", headers=self.headers(token), json={"query": "show all"})
+        self.assertEqual(query.status_code, 503)
+        self.assertEqual(query.json()["error_code"], "WORKFLOW_UNAVAILABLE")
+
+    def test_filters_pagination_and_watcher_tables_are_not_detector_owned(self):
+        token = self.headers(self.login("bob"))
+        page = self.client.get("/api/v2/alerts?severity=High&status=open&limit=1", headers=token)
+        self.assertEqual(page.status_code, 200, page.text)
+        self.assertEqual(page.json()["limit"], 1)
+        self.assertGreaterEqual(page.json()["total"], 1)
+        owned = {table.name for table in auth_metadata.tables.values()}
+        self.assertNotIn("alerts", owned)
+        self.assertNotIn("detections", owned)
+        self.assertIn("watcher_cases", owned)
+        self.assertIn("watcher_case_evidence", owned)
+        self.assertIn("watcher_alert_notes", owned)
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.scalar(select(case_evidence.c.evidence_id)), None)
+
+
+if __name__ == "__main__":
+    unittest.main()

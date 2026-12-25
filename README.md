@@ -2,13 +2,13 @@
 
 Command Watcher AI는 서버 명령어 실행 이력을 MySQL과 Chroma Vector DB에 저장하고, 자연어 질문으로 로그 조회, 이상 행동 탐지, 워크플로우 추천, 컴플라이언스 점검, 인시던트 분석을 수행하는 FastAPI 기반 분석 도구입니다.
 
-## D01 운영 API (현재 구현 범위)
+## D01/D02 운영 API (현재 구현 범위)
 
-D01은 공통 MariaDB 10.6+에 저장된 탐지기의 마스킹 이벤트를 인증된 사용자의 범위 안에서만 조회합니다. 기존 무인증 웹 화면, `/query`의 범용 SQL/Chroma/LLM 실행은 안전한 구현(D02/D03)이 제공되기 전까지 활성화하지 않습니다. 아래의 기존 기능 및 설치 설명은 개발·평가용 레거시 경로이며 D01 운영 시작 절차가 아닙니다.
+D01은 공통 MariaDB 10.6+에 저장된 탐지기의 마스킹 이벤트를 인증된 사용자의 범위 안에서만 조회합니다. D02는 탐지기가 발행한 경보를 같은 권한 범위에서 조회·상태 변경하고, 허용된 근거 스냅숏으로 사건을 등록합니다. `/query`의 범용 SQL/Chroma/LLM 실행은 D03 안전한 실행기가 제공되기 전까지 활성화하지 않습니다. 아래의 기존 기능 및 설치 설명은 개발·평가용 레거시 경로이며 운영 시작 절차가 아닙니다.
 
 - 같은 MariaDB 서버의 기존 탐지기 DB를 `DB_NAME`으로 설정합니다. Detector Alembic은 기존 DB의 테이블만 소유합니다.
 - 인증·세션·권한·감사·분석 이력은 동일 서버의 별도 `WATCHER_AUTH_DB` 스키마에 둡니다. 신규 서비스나 SSO/LLM 서버는 필요하지 않습니다.
-- 운영 계정에는 탐지기 `events` 테이블 SELECT만, 인증 스키마에는 필요한 SELECT/INSERT/UPDATE만 부여합니다. 스키마 생성 권한은 초기 설정을 수행하는 운영자 계정에만 부여합니다. 실제 비밀번호와 접속 정보는 로컬 `.env`에만 저장합니다.
+- 운영 계정에는 탐지기 `events`, `detections`, `alerts`, `alert_events`, `rule_hits` SELECT와 경보 분류를 위한 `alerts`의 `state`/`assignee`/`lock_version`/`updated_at` UPDATE만, 인증 스키마에는 필요한 SELECT/INSERT/UPDATE만 부여합니다. 탐지기 Alembic 테이블을 이 저장소가 만들거나 변경하지 않습니다. 스키마 생성 권한은 초기 설정을 수행하는 운영자 계정에만 부여합니다. 실제 비밀번호와 접속 정보는 로컬 `.env`에만 저장합니다.
 - MariaDB 관리자가 문자셋 `utf8mb4`, 콜레이션 `utf8mb4_bin`인 별도 인증 DB를 생성한 뒤 아래를 실행합니다. 기존 탐지기 DB는 B01 이상 마이그레이션되어 있어야 합니다.
 
 ```bash
@@ -33,10 +33,15 @@ python3 -m venv .venv
 | GET /api/v2/events/summary | 동일 권한 조건으로 전체/성공/실패/미상 집계 |
 | GET /api/v2/analyses/{analysis_id} | 소유자와 현재 권한 버전 일치 검증; 신규 분석 실행은 D03 |
 | POST /query | 인증 후 안전한 분석 실행기 미구현 시 503 |
+| GET /api/v2/alerts | 현재 범위 내 경보 목록. status/severity/페이지 |
+| GET /api/v2/alerts/{alert_id} | 경보 상세와 근거 스냅숏. 범위 밖은 404 |
+| PATCH /api/v2/alerts/{alert_id} | If-Match 또는 expected_version 필수. 불일치 412 |
+| POST /api/v2/cases | 조사자가 허용된 경보로 사건과 불변 근거를 등록 |
+| GET /api/v2/cases, GET /api/v2/cases/{case_id} | 범위 안 사건 목록·상세 |
 
-로그인 이후 HTTP 요청의 `Authorization: Bearer <token>` 헤더에 토큰을 전달합니다. 토큰을 브라우저 영구 저장소에 넣지 않습니다. 토큰은 DB에 SHA-256 다이제스트로만 저장하고 세션 만료 및 권한 변경을 매 조회마다 검사합니다. 기본 바인딩은 루프백(127.0.0.1:8000)이며 원격 운영에선 배포 전에 내부 TLS와 전송 보안을 구성해야 합니다. 현재 D01은 브라우저 로그인 UI를 제공하지 않으며 D02에서 구현합니다.
+로그인 이후 HTTP 요청의 `Authorization: Bearer <token>` 헤더에 토큰을 전달합니다. 토큰을 브라우저 영구 저장소에 넣지 않습니다. 토큰은 DB에 SHA-256 다이제스트로만 저장하고 세션 만료 및 권한 변경을 매 조회마다 검사합니다. 기본 바인딩은 루프백(127.0.0.1:8000)이며 원격 운영에선 배포 전에 내부 TLS와 전송 보안을 구성해야 합니다. `/` 는 인증된 경보·사건 화면이며 정적 자산은 `/static`에서만 제공합니다.
 
-D01 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d01_access.py -v`. 전체 레거시 회귀 시험에는 아래 개발 의존성이 추가로 필요합니다. 실제 MariaDB 통합 시험은 같은 서버에 이름이 `watcher_d01_test_`로 시작하는 두 개의 빈 테스트 DB를 준비하고, 로컬 `.env.d01-test`에 DB_NAME, WATCHER_AUTH_DB 및 접속 정보(해당 테스트 DB만 접근 가능한 계정)를 설정한 뒤 `.venv/bin/python -m unittest discover -s tests -p test_d01_mariadb.py -v`로 실행합니다. 테스트 전용 DB가 비어 있지 않으면 작업을 중단하며 운영 DB에는 테스트를 수행하지 않습니다.
+D01 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d01_access.py -v`. D02 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d02_investigation.py -v`. 전체 레거시 회귀 시험에는 아래 개발 의존성이 추가로 필요합니다. 실제 MariaDB 통합 시험은 같은 서버에 이름이 `watcher_d01_test_`로 시작하는 두 개의 빈 테스트 DB를 준비하고, 로컬 `.env.d01-test`에 DB_NAME, WATCHER_AUTH_DB 및 접속 정보(해당 테스트 DB만 접근 가능한 계정)를 설정한 뒤 `.venv/bin/python -m unittest discover -s tests -p test_d01_mariadb.py -v`로 실행합니다. 테스트 전용 DB가 비어 있지 않으면 작업을 중단하며 운영 DB에는 테스트를 수행하지 않습니다.
 
 ## 주요 기능
 
