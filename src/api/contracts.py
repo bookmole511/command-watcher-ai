@@ -699,6 +699,20 @@ def consume_detection_result(payload: Mapping[str, Any]) -> DetectionResultV2:
     return DetectionResultV2.model_validate(payload)
 
 
+def consume_detection_payload(
+    payload: Any,
+) -> tuple[DetectionResultV2 | None, DetectionBodyV2 | None]:
+    """Accept a nested DetectionResultV2 envelope or a bare DetectionBodyV2."""
+    if not isinstance(payload, Mapping):
+        return None, None
+    if "detection" in payload:
+        model = consume_detection_result(payload)
+        return model, model.detection
+    if "status" in payload:
+        return None, DetectionBodyV2.model_validate(payload)
+    return None, None
+
+
 def consume_public_evidence(payload: Mapping[str, Any]) -> PublicEvidenceV2:
     return PublicEvidenceV2.model_validate(payload)
 
@@ -776,6 +790,46 @@ def _iter_tool_payloads(tool_results: Any) -> list[tuple[str, Any]]:
     return items
 
 
+def _map_consumed_detection_status(
+    body: DetectionBodyV2,
+    *,
+    ingest_status: str | None,
+    explanation_status: str | None,
+    warnings: list[str],
+) -> AnalysisStatus:
+    status = map_detection_to_analysis_status(body)
+    if ingest_status == "pending" and status == "complete":
+        return "pending"
+    if explanation_status == "failed" and status == "complete":
+        warnings.append("EXPLANATION_FAILED")
+        return "partial"
+    return status
+
+
+def _is_empty_workflow_result(state: Mapping[str, Any]) -> bool:
+    """True when invoke produced no usable analysis outcome."""
+    if not state:
+        return True
+    if state.get("analysis_status"):
+        return False
+    if state.get("detection_result") or state.get("detection"):
+        return False
+    tool_results = state.get("tool_results")
+    if isinstance(tool_results, Mapping) and tool_results:
+        return False
+    if isinstance(tool_results, list) and tool_results:
+        return False
+    if state.get("error") or state.get("error_code"):
+        return False
+    if str(state.get("final_response") or "").strip():
+        return False
+    if state.get("structured_response"):
+        return False
+    if state.get("result_count") is not None:
+        return False
+    return True
+
+
 def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     """Infer a separated analyzer outcome from graph state and tool payloads."""
     state = state or {}
@@ -788,21 +842,19 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
         error_code=state.get("error_code"),
     )
 
-    detection_model: DetectionResultV2 | None = None
-    if isinstance(detection_payload, Mapping) and "detection" in detection_payload:
-        detection_model = consume_detection_result(detection_payload)
+    detection_model, detection_body = consume_detection_payload(detection_payload)
+    if detection_model is not None:
         stages = map_detector_stages(detection_model)
-    elif isinstance(detection_payload, Mapping) and "status" in detection_payload:
-        body = DetectionBodyV2.model_validate(detection_payload)
+    elif detection_body is not None:
         stages = StageStateV2(
             ingest_status=state.get("ingest_status") or "accepted",
-            detection_status=body.status,
+            detection_status=detection_body.status,
             explanation_status=state.get("explanation_status") or "not_requested",
-            decision=body.decision,
-            hybrid_score=body.hybrid_score,
-            missing_signals=list(body.missing_signals),
-            rule_hits=list(body.rule_hits),
-            error_code=body.error_code or state.get("error_code"),
+            decision=detection_body.decision,
+            hybrid_score=detection_body.hybrid_score,
+            missing_signals=list(detection_body.missing_signals),
+            rule_hits=list(detection_body.rule_hits),
+            error_code=detection_body.error_code or state.get("error_code"),
         )
 
     failed_tools: list[str] = []
@@ -826,36 +878,69 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     status: AnalysisStatus
     error_code = state.get("error_code") or stages.error_code
     warnings = list(state.get("warnings") or [])
+    detection_mapped: AnalysisStatus | None = None
+    if detection_body is not None:
+        ingest_status = (
+            detection_model.ingest_status
+            if detection_model is not None
+            else (state.get("ingest_status") or stages.ingest_status)
+        )
+        explanation_status = (
+            detection_model.explanation_status
+            if detection_model is not None
+            else (state.get("explanation_status") or stages.explanation_status)
+        )
+        detection_mapped = _map_consumed_detection_status(
+            detection_body,
+            ingest_status=ingest_status,
+            explanation_status=explanation_status,
+            warnings=warnings,
+        )
 
-    if explicit in {"complete", "empty", "partial", "unavailable"}:
-        status = explicit
-    elif detection_model is not None:
-        status = map_detection_to_analysis_status(detection_model.detection)
-        if detection_model.ingest_status == "pending" and status == "complete":
-            status = "pending"
-        if detection_model.explanation_status == "failed" and status == "complete":
-            status = "partial"
-            warnings.append("EXPLANATION_FAILED")
-    elif explicit == "pending" and state.get("detection_result"):
-        status = "pending"
-    elif failed_tools and succeeded_tools:
-        status = "partial"
-        error_code = error_code or "PARTIAL_SIGNALS"
-        warnings.append("PARTIAL_SIGNALS")
-    elif failed_tools and not succeeded_tools:
+    all_tools_failed = bool(failed_tools) and not succeeded_tools
+
+    if all_tools_failed:
+        # Explicit complete/empty must not hide a total required-source failure.
         status = "unavailable"
         error_code = error_code or (
             "AUDIT_SOURCE_UNAVAILABLE"
             if state.get("intent") == "compliance"
             else "QUERY_SOURCE_UNAVAILABLE"
         )
+    elif explicit in {"complete", "empty", "partial", "unavailable"}:
+        status = explicit
+    elif detection_mapped is not None:
+        status = detection_mapped
+    elif explicit == "pending" and (
+        state.get("detection_result") or detection_body is not None
+    ):
+        status = "pending"
+    elif failed_tools and succeeded_tools:
+        status = "partial"
+        error_code = error_code or "PARTIAL_SIGNALS"
+        warnings.append("PARTIAL_SIGNALS")
     elif state.get("error") and not succeeded_tools:
         status = "unavailable"
         error_code = error_code or "INTERNAL_ERROR"
     elif result_count == 0 and succeeded_tools:
         status = "empty"
+    elif _is_empty_workflow_result(state):
+        status = "unavailable"
+        error_code = error_code or "WORKFLOW_UNAVAILABLE"
     else:
         status = "complete"
+
+    if (
+        detection_mapped in {"unavailable", "partial", "pending"}
+        and status in {"complete", "empty"}
+    ):
+        status = detection_mapped
+
+    if status == "unavailable" and detection_mapped == "unavailable":
+        error_code = error_code or (
+            (detection_body.error_code if detection_body is not None else None)
+            or "DETECTION_UNAVAILABLE"
+        )
 
     if status in {"unavailable", "partial", "empty", "pending"}:
         # Incomplete or failed work must never keep a confirmed compliance score.

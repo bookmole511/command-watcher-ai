@@ -379,6 +379,88 @@ class OutcomeSeparationTests(unittest.TestCase):
         self.assertEqual(classified["result_count"], 0)
         self.assertTrue(classified["success"])
 
+    def test_bare_detection_bodies_drive_analysis_status(self):
+        cases = (
+            (
+                {"status": "unavailable", "generation": "g-1"},
+                "unavailable",
+                503,
+                False,
+            ),
+            (
+                {
+                    "status": "partial",
+                    "generation": "g-1",
+                    "missing_signals": ["iforest"],
+                },
+                "partial",
+                200,
+                True,
+            ),
+            (
+                {"status": "pending", "generation": "g-1"},
+                "pending",
+                200,
+                True,
+            ),
+        )
+        for body, status, http_status, success in cases:
+            with self.subTest(status=status, key="detection_result"):
+                classified = classify_graph_state(
+                    {"intent": "anomaly", "detection_result": body}
+                )
+                self.assertEqual(classified["status"], status)
+                self.assertEqual(classified["http_status"], http_status)
+                self.assertEqual(classified["success"], success)
+                self.assertEqual(classified["stages"].detection_status, status)
+                self.assertNotEqual(classified["status"], "complete")
+            with self.subTest(status=status, key="detection"):
+                classified = classify_graph_state({"intent": "anomaly", "detection": body})
+                self.assertEqual(classified["status"], status)
+                self.assertEqual(classified["http_status"], http_status)
+                self.assertEqual(classified["success"], success)
+
+        unavailable_payload, unavailable_http = build_query_compat_response(
+            {
+                "intent": "anomaly",
+                "detection_result": {"status": "unavailable", "generation": "g-1"},
+            },
+            execution_time=0.1,
+        )
+        self.assertEqual(unavailable_http, 503)
+        self.assertFalse(unavailable_payload["success"])
+        self.assertEqual(unavailable_payload["status"], "unavailable")
+
+    def test_explicit_complete_does_not_win_when_all_tools_failed(self):
+        classified = classify_graph_state(
+            {
+                "intent": "query",
+                "analysis_status": "complete",
+                "final_response": "조회 결과입니다.",
+                "tool_results": {"mysql": _fail()},
+                "structured_response": {"compliance_score": 100},
+            }
+        )
+        self.assertEqual(classified["status"], "unavailable")
+        self.assertFalse(classified["success"])
+        self.assertEqual(classified["http_status"], 503)
+        self.assertIsNone(classified["compliance_score"])
+
+    def test_empty_workflow_result_is_not_complete(self):
+        for state in (None, {}, {"user_query": "로그 조회"}):
+            with self.subTest(state=state):
+                classified = classify_graph_state(state)
+                self.assertEqual(classified["status"], "unavailable")
+                self.assertFalse(classified["success"])
+                self.assertEqual(classified["http_status"], 503)
+                self.assertNotEqual(classified["status"], "complete")
+
+        payload, http_status = build_query_compat_response({}, execution_time=0.1)
+        self.assertEqual(http_status, 503)
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["status"], "unavailable")
+        self.assertIsNone(payload.get("compliance_score"))
+
 
 class SanitizationTests(unittest.TestCase):
     def test_sql_dumps_and_tracebacks_are_stripped(self):
@@ -567,6 +649,15 @@ class QueryApiContractTests(unittest.TestCase):
         mysql = (body.get("tool_results") or {}).get("mysql") or {}
         self.assertNotIn("data", mysql)
         self.assertNotIn("error", mysql)
+
+    def test_empty_workflow_result_is_not_http_200_complete(self):
+        self.workflow_result = {}
+        response = self.client.post("/query", json={"query": "로그 조회"})
+        self.assertEqual(response.status_code, 503)
+        body = response.json()
+        self.assertFalse(body["success"])
+        self.assertEqual(body["status"], "unavailable")
+        self.assertNotEqual(body["status"], "complete")
 
     def test_workflow_exception_is_not_http_200(self):
         self.workflow_error = RuntimeError(

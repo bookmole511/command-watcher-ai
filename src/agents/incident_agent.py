@@ -10,6 +10,7 @@ IncidentAgent - 인시던트 조사 및 근본원인 분석 (RCA)
 
 from __future__ import annotations
 
+import numbers
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -123,11 +124,19 @@ LIMIT {limit}
 # =============================================================================
 # 분석 로직
 # =============================================================================
+def _parse_timeline_exit_code(value: Any) -> Optional[int]:
+    """Accept a real int or null. bool and floats are not exit codes."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError("exit_code must be an integer or null")
+    return int(value)
+
+
 def _build_timeline(rows: List[Dict[str, Any]]) -> List[TimelineEvent]:
     events: List[TimelineEvent] = []
     for r in rows:
-        raw_exit = r.get("exit_code", None)
-        exit_code = None if raw_exit is None else int(raw_exit)
+        exit_code = _parse_timeline_exit_code(r.get("exit_code", None))
         events.append(
             TimelineEvent(
                 timestamp=str(r.get("timestamp", "")),
