@@ -240,12 +240,11 @@ class DetectorContractConsumeTests(unittest.TestCase):
                     "hybrid_score": None,
                     "generation": "g-017",
                     "missing_signals": ["iforest"],
-                    "error_code": "MODEL_TIMEOUT",
                 },
             }
         )
         self.assertEqual(unavailable.detection.status, "unavailable")
-        self.assertEqual(unavailable.detection.error_code, "MODEL_TIMEOUT")
+        self.assertEqual(unavailable.detection.missing_signals, ["iforest"])
 
     def test_only_complete_can_confirm_normal(self):
         with self.assertRaises(ValidationError):

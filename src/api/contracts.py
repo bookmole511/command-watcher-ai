@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -387,6 +388,11 @@ class CommandEventV2(BaseModel):
     def _parse_confidence(cls, value: float | None) -> float | None:
         return _finite_unit_interval(value, "parse_confidence")
 
+    @field_validator("team")
+    @classmethod
+    def _team(cls, value: str | None) -> str | None:
+        return _optional_bounded_str(value, "team", MAX_ID_LEN)
+
     @model_validator(mode="after")
     def _representation(self) -> CommandEventV2:
         representation = self.command_representation
@@ -401,18 +407,31 @@ class CommandEventV2(BaseModel):
                 raise ValueError("structured events must not set parse_confidence")
             if self.command is None or self.command.strip() == "":
                 raise ValueError("command must be a non-blank string")
+            if self.command != self.command.strip():
+                raise ValueError("command must not have leading or trailing whitespace")
             if _utf8_len(self.command) > MAX_COMMAND_BYTES:
                 raise ValueError(f"command exceeds {MAX_COMMAND_BYTES} UTF-8 bytes")
+            if len(self.args) > MAX_ARGS_ITEMS:
+                raise ValueError(f"args exceeds {MAX_ARGS_ITEMS} items")
             for index, token in enumerate(self.args):
                 if not isinstance(token, str):
                     raise ValueError("args items must be strings")
                 if _utf8_len(token) > MAX_ARG_ITEM_BYTES:
                     raise ValueError(f"args[{index}] exceeds {MAX_ARG_ITEM_BYTES} UTF-8 bytes")
+            canonical = " ".join([self.command, *self.args]).strip()
+            if canonical == "":
+                raise ValueError("command and args must not be empty or whitespace-only")
+            if _utf8_len(canonical) > MAX_COMMAND_BYTES:
+                raise ValueError(
+                    f"canonical command exceeds {MAX_COMMAND_BYTES} UTF-8 bytes"
+                )
         else:
             if self.args:
                 raise ValueError("raw_text events must not fabricate args; leave args empty")
             if self.raw_text is None or self.raw_text.strip() == "":
                 raise ValueError("raw_text must be a non-blank string")
+            if _utf8_len(self.raw_text) > MAX_COMMAND_BYTES:
+                raise ValueError(f"raw_text exceeds {MAX_COMMAND_BYTES} UTF-8 bytes")
             if self.command not in (None, "") and self.command != self.raw_text:
                 raise ValueError("raw_text events must not carry a separate split command")
             self.command = None
@@ -446,6 +465,13 @@ class IngestReceiptV2(BaseModel):
             return None
         return _require_id(value, "event_id")
 
+    @field_validator("payload_digest")
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        if any(ch not in "0123456789abcdef" for ch in value):
+            raise ValueError("payload_digest must be lowercase hex SHA-256")
+        return value
+
     @model_validator(mode="after")
     def _outcome_consistency(self) -> IngestReceiptV2:
         expected_status = {"accepted": 202, "duplicate": 200, "conflict": 409}[self.outcome]
@@ -470,7 +496,6 @@ class DetectionBodyV2(BaseModel):
     rule_hits: list[str] = Field(default_factory=list, max_length=MAX_RULE_HITS)
     generation: str = Field(..., min_length=1, max_length=MAX_ID_LEN)
     missing_signals: list[str] = Field(default_factory=list)
-    error_code: str | None = Field(default=None, max_length=64)
 
     @field_validator("generation")
     @classmethod
@@ -592,6 +617,15 @@ class PublicEvidenceV2(BaseModel):
     def _parse_confidence(cls, value: float | None) -> float | None:
         return _finite_unit_interval(value, "parse_confidence")
 
+    @field_validator("rule_hits")
+    @classmethod
+    def _rule_hits(cls, value: list[str]) -> list[str]:
+        if len(value) > MAX_RULE_HITS:
+            raise ValueError(f"rule_hits exceeds {MAX_RULE_HITS} items")
+        for item in value:
+            _require_id(item, "rule_id", max_len=64)
+        return value
+
     @field_validator("reasons")
     @classmethod
     def _reasons(cls, value: list[str]) -> list[str]:
@@ -623,6 +657,8 @@ class PublicEvidenceV2(BaseModel):
                 raise ValueError("argv evidence must not set parse_confidence")
             if self.command is None or self.command.strip() == "":
                 raise ValueError("argv evidence requires command")
+            if self.command != self.command.strip():
+                raise ValueError("command must not have leading or trailing whitespace")
             if self.args is None:
                 raise ValueError("argv evidence requires args")
         else:
@@ -713,6 +749,30 @@ def consume_detection_payload(
     return None, None
 
 
+def _detection_payload_from_state(state: Mapping[str, Any]) -> Any:
+    if state.get("detection_result") is not None:
+        return state.get("detection_result")
+    if state.get("detection") is not None:
+        return state.get("detection")
+    return None
+
+
+def _consume_detection_from_state(
+    state: Mapping[str, Any],
+) -> tuple[DetectionResultV2 | None, DetectionBodyV2 | None, bool]:
+    """Return consumed detection plus whether a present payload was malformed."""
+    payload = _detection_payload_from_state(state)
+    if payload is None:
+        return None, None, False
+    try:
+        model, body = consume_detection_payload(payload)
+    except (ValidationError, ValueError, TypeError):
+        return None, None, True
+    if model is None and body is None:
+        return None, None, True
+    return model, body, False
+
+
 def consume_public_evidence(payload: Mapping[str, Any]) -> PublicEvidenceV2:
     return PublicEvidenceV2.model_validate(payload)
 
@@ -737,7 +797,7 @@ def map_detector_stages(result: DetectionResultV2) -> StageStateV2:
         hybrid_score=detection.hybrid_score,
         missing_signals=list(detection.missing_signals),
         rule_hits=list(detection.rule_hits),
-        error_code=detection.error_code,
+        error_code=None,
     )
 
 
@@ -834,7 +894,6 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     """Infer a separated analyzer outcome from graph state and tool payloads."""
     state = state or {}
     explicit = state.get("analysis_status")
-    detection_payload = state.get("detection_result") or state.get("detection")
     stages = StageStateV2(
         ingest_status=state.get("ingest_status") or "pending",
         detection_status=state.get("detection_status") or "pending",
@@ -842,9 +901,11 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
         error_code=state.get("error_code"),
     )
 
-    detection_model, detection_body = consume_detection_payload(detection_payload)
+    detection_model, detection_body, detection_invalid = _consume_detection_from_state(state)
     if detection_model is not None:
         stages = map_detector_stages(detection_model)
+        if state.get("error_code"):
+            stages.error_code = state.get("error_code")
     elif detection_body is not None:
         stages = StageStateV2(
             ingest_status=state.get("ingest_status") or "accepted",
@@ -854,7 +915,14 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
             hybrid_score=detection_body.hybrid_score,
             missing_signals=list(detection_body.missing_signals),
             rule_hits=list(detection_body.rule_hits),
-            error_code=detection_body.error_code or state.get("error_code"),
+            error_code=state.get("error_code"),
+        )
+    elif detection_invalid:
+        stages = StageStateV2(
+            ingest_status=state.get("ingest_status") or "pending",
+            detection_status="unavailable",
+            explanation_status=state.get("explanation_status") or "not_requested",
+            error_code=state.get("error_code") or "DETECTION_UNAVAILABLE",
         )
 
     failed_tools: list[str] = []
@@ -898,6 +966,13 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
         )
 
     all_tools_failed = bool(failed_tools) and not succeeded_tools
+    graph_detection_status = state.get("detection_status")
+    detection_unavailable = (
+        detection_invalid
+        or detection_mapped == "unavailable"
+        or graph_detection_status == "unavailable"
+        or (detection_body is not None and detection_body.status == "unavailable")
+    )
 
     if all_tools_failed:
         # Explicit complete/empty must not hide a total required-source failure.
@@ -907,18 +982,27 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
             if state.get("intent") == "compliance"
             else "QUERY_SOURCE_UNAVAILABLE"
         )
-    elif explicit in {"complete", "empty", "partial", "unavailable"}:
-        status = explicit
-    elif detection_mapped is not None:
-        status = detection_mapped
-    elif explicit == "pending" and (
-        state.get("detection_result") or detection_body is not None
-    ):
+    elif detection_unavailable:
+        # Malformed detection, graph detection_status, or a consumed unavailable
+        # verdict must not collapse into HTTP 200 complete.
+        status = "unavailable"
+        error_code = error_code or "DETECTION_UNAVAILABLE"
+    elif explicit == "unavailable":
+        status = "unavailable"
+    elif explicit == "pending" or detection_mapped == "pending":
         status = "pending"
     elif failed_tools and succeeded_tools:
+        # Explicit complete must not hide partial tool failures or keep a fake score.
         status = "partial"
         error_code = error_code or "PARTIAL_SIGNALS"
         warnings.append("PARTIAL_SIGNALS")
+    elif detection_mapped == "partial" or explicit == "partial":
+        status = "partial"
+        error_code = error_code or "PARTIAL_SIGNALS"
+    elif explicit in {"complete", "empty"}:
+        status = explicit
+    elif detection_mapped is not None:
+        status = detection_mapped
     elif state.get("error") and not succeeded_tools:
         status = "unavailable"
         error_code = error_code or "INTERNAL_ERROR"
@@ -936,11 +1020,10 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     ):
         status = detection_mapped
 
-    if status == "unavailable" and detection_mapped == "unavailable":
-        error_code = error_code or (
-            (detection_body.error_code if detection_body is not None else None)
-            or "DETECTION_UNAVAILABLE"
-        )
+    if status == "unavailable" and (
+        detection_mapped == "unavailable" or detection_invalid
+    ):
+        error_code = error_code or "DETECTION_UNAVAILABLE"
 
     if status in {"unavailable", "partial", "empty", "pending"}:
         # Incomplete or failed work must never keep a confirmed compliance score.
