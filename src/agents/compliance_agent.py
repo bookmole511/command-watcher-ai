@@ -94,7 +94,10 @@ class ComplianceViolation(BaseModel):
 
 class ComplianceResult(BaseModel):
     """컴플라이언스 감사 전체 결과"""
-    compliance_score: float = Field(..., ge=0, le=100, description="0~100점 (높을수록 준수)")
+    compliance_score: Optional[float] = Field(
+        default=None, ge=0, le=100, description="0~100점 (높을수록 준수). 판정 불가면 null"
+    )
+    analysis_status: str = "complete"
     total_violations: int
     severity_breakdown: Dict[str, int] = Field(default_factory=dict)
     violations: List[ComplianceViolation] = Field(default_factory=list)
@@ -166,8 +169,18 @@ LIMIT 15
 """.strip()
 
 
+def _tool_failed(result: Any) -> bool:
+    if not isinstance(result, dict):
+        return True
+    if result.get("success") is False:
+        return True
+    if result.get("error"):
+        return True
+    return False
+
+
 def _rows(result: Dict[str, Any], limit: int = 200) -> List[Dict[str, Any]]:
-    if not result or result.get("success") is False:
+    if not result or _tool_failed(result):
         return []
     data = result.get("data")
     if not isinstance(data, list):
@@ -209,6 +222,9 @@ def _build_compliance_result(
     failed_rows: List[Dict],
     user_stats: List[Dict],
     days: int,
+    *,
+    analysis_status: str = "complete",
+    score_allowed: bool = True,
 ) -> ComplianceResult:
     # 규칙 기반 위반 탐지
     rule_violations = _match_rules(high_risk_rows)
@@ -257,16 +273,29 @@ def _build_compliance_result(
     medium = severity_breakdown.get("Medium", 0)
 
     penalty = critical * 12 + high * 6 + medium * 2.5
-    score = max(0.0, min(100.0, round(100 - penalty, 1)))
+    score: Optional[float]
+    if score_allowed:
+        score = max(0.0, min(100.0, round(100 - penalty, 1)))
+    else:
+        score = None
 
     # 요약 문장
     total = len(rule_violations)
-    summary = (
-        f"총 {total}건의 컴플라이언스 위반이 탐지되었습니다. "
-        f"Critical {critical}건, High {high}건, Medium {medium}건."
-        if total > 0
-        else "분석 기간 내 주요 컴플라이언스 위반이 탐지되지 않았습니다."
-    )
+    if analysis_status == "unavailable":
+        summary = "감사 데이터를 조회하지 못해 준수 여부를 판단할 수 없습니다."
+    elif analysis_status == "partial":
+        summary = (
+            "일부 감사 조회만 성공했습니다. 확인된 위반은 유지하지만 전체 준수 점수는 보류합니다."
+        )
+    elif analysis_status == "empty":
+        summary = "조건에 맞는 감사 대상 기록이 없습니다."
+    elif total > 0:
+        summary = (
+            f"총 {total}건의 컴플라이언스 위반이 탐지되었습니다. "
+            f"Critical {critical}건, High {high}건, Medium {medium}건."
+        )
+    else:
+        summary = "분석 기간 내 주요 컴플라이언스 위반이 탐지되지 않았습니다."
 
     # 기본 권고사항 (LLM이 더 다듬음)
     recommendations: List[str] = []
@@ -286,6 +315,7 @@ def _build_compliance_result(
         summary=summary,
         recommendations=recommendations,
         analysis_period_days=days,
+        analysis_status=analysis_status,
     )
 
 
@@ -335,45 +365,92 @@ class ComplianceAgent:
         if self.mysql_tool is None:
             raise RuntimeError("ComplianceAgent: mysql_tool이 초기화되지 않았습니다. 서버를 재시작하세요.")
 
-        # 데이터 수집
-        high_risk = _rows(self.mysql_tool.invoke({"sql_query": _high_risk_commands_sql(days)}))
-        failed = _rows(self.mysql_tool.invoke({"sql_query": _failed_commands_sql(days)}))
-        user_stats = _rows(self.mysql_tool.invoke({"sql_query": _user_violation_stats_sql(days)}))
+        # 데이터 수집. 실패를 빈 결과로 바꾸지 않는다.
+        high_risk_result = self.mysql_tool.invoke({"sql_query": _high_risk_commands_sql(days)})
+        failed_result = self.mysql_tool.invoke({"sql_query": _failed_commands_sql(days)})
+        stats_result = self.mysql_tool.invoke({"sql_query": _user_violation_stats_sql(days)})
 
-        # Structured 결과 생성
-        result = _build_compliance_result(high_risk, failed, user_stats, days)
+        source_failures = {
+            "high_risk": _tool_failed(high_risk_result),
+            "failed_commands": _tool_failed(failed_result),
+            "user_stats": _tool_failed(stats_result),
+        }
+        failed_count = sum(1 for failed in source_failures.values() if failed)
+        high_risk = _rows(high_risk_result)
+        failed = _rows(failed_result)
+        user_stats = _rows(stats_result)
 
-        # LLM으로 고품질 Markdown 리포트 생성
-        try:
-            chain = self.prompt | self.llm
-            llm_response = chain.invoke(
-                {
-                    "query": query,
-                    "compliance_score": result.compliance_score,
-                    "total_violations": result.total_violations,
-                    "severity_breakdown": result.severity_breakdown,
-                    "top_users": safe_json_dumps(result.top_violating_users),
-                    "violations_sample": safe_json_dumps(result.violations[:15]),
-                }
-            )
-            result.report_markdown = llm_response.content
-        except Exception as e:
-            result.report_markdown = f"리포트 생성 중 오류 발생: {str(e)}"
+        if failed_count == 3:
+            analysis_status = "unavailable"
+            error_code = "AUDIT_SOURCE_UNAVAILABLE"
+        elif failed_count > 0:
+            analysis_status = "partial"
+            error_code = "PARTIAL_SIGNALS"
+        elif not high_risk and not failed and not user_stats:
+            analysis_status = "empty"
+            error_code = None
+        else:
+            analysis_status = "complete"
+            error_code = None
+
+        # Structured 결과 생성. 실패·0건·부분 성공에서는 100점을 만들지 않는다.
+        result = _build_compliance_result(
+            high_risk,
+            failed,
+            user_stats,
+            days,
+            analysis_status=analysis_status,
+            score_allowed=analysis_status == "complete",
+        )
+
+        # LLM으로 고품질 Markdown 리포트 생성. 판정 불가 시 점수 리포트를 만들지 않는다.
+        if analysis_status == "unavailable":
+            result.report_markdown = result.summary
+        else:
+            try:
+                chain = self.prompt | self.llm
+                llm_response = chain.invoke(
+                    {
+                        "query": query,
+                        "compliance_score": result.compliance_score,
+                        "total_violations": result.total_violations,
+                        "severity_breakdown": result.severity_breakdown,
+                        "top_users": safe_json_dumps(result.top_violating_users),
+                        "violations_sample": safe_json_dumps(result.violations[:15]),
+                    }
+                )
+                result.report_markdown = llm_response.content
+            except Exception:
+                result.report_markdown = result.summary
 
         # State 저장 (AnomalyAgent 스타일)
         payload = result.model_dump() if hasattr(result, "model_dump") else result.dict()
 
         state.setdefault("tool_results", {})["compliance"] = {
-            "params": {"days": days, "query": query},
-            "raw_high_risk": json_safe(high_risk[:30]),
-            "raw_failed": json_safe(failed[:30]),
-            "user_stats": json_safe(user_stats),
+            "params": {"days": days},
+            "high_risk": {
+                "success": not source_failures["high_risk"],
+                "row_count": len(high_risk),
+            },
+            "failed_commands": {
+                "success": not source_failures["failed_commands"],
+                "row_count": len(failed),
+            },
+            "user_stats": {
+                "success": not source_failures["user_stats"],
+                "row_count": len(user_stats),
+            },
             "structured_result": payload,
         }
 
         state["compliance_result"] = payload
         state["structured_response"] = {"compliance": payload}
         state["final_response"] = result.report_markdown or result.summary
+        state["analysis_status"] = analysis_status
+        state["error_code"] = error_code
+        state["result_count"] = len(high_risk) + len(failed) + len(user_stats)
+        if analysis_status == "unavailable":
+            state["error"] = "AUDIT_SOURCE_UNAVAILABLE"
 
         state.setdefault("messages", []).append(AIMessage(content=state["final_response"]))
 

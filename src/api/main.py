@@ -1,11 +1,15 @@
-# src/api/main.py
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 from typing import Optional
 import time
 from pathlib import Path
 
+from src.api.contracts import (
+    build_public_error_response,
+    build_query_compat_response,
+)
 from src.config import (
     LLM_MODEL,
     LLM_NUM_CTX,
@@ -41,6 +45,29 @@ class QueryRequest(BaseModel):
     thread_id: Optional[str] = "default"
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    payload, status_code = build_public_error_response(
+        error_code="INVALID_REQUEST",
+        execution_time=0.0,
+        http_status=422,
+    )
+    return JSONResponse(status_code=status_code, content=payload)
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    code = "INVALID_QUERY" if exc.status_code == 400 else "INTERNAL_ERROR"
+    if exc.status_code == 503:
+        code = "WORKFLOW_UNAVAILABLE"
+    payload, status_code = build_public_error_response(
+        error_code=code,
+        execution_time=0.0,
+        http_status=exc.status_code,
+    )
+    return JSONResponse(status_code=status_code, content=payload)
+
+
 @app.get("/", response_class=FileResponse)
 async def home():
     """현대적인 Command Watcher AI UI"""
@@ -55,30 +82,40 @@ async def query(request: QueryRequest):
     start_time = time.time()
     try:
         if not request.query or not request.query.strip():
-            raise HTTPException(status_code=400, detail="쿼리를 입력해주세요.")
+            payload, status_code = build_public_error_response(
+                error_code="INVALID_QUERY",
+                execution_time=round(time.time() - start_time, 2),
+                http_status=400,
+            )
+            return JSONResponse(status_code=status_code, content=payload)
+
+        if workflow is None:
+            payload, status_code = build_public_error_response(
+                error_code="WORKFLOW_UNAVAILABLE",
+                execution_time=round(time.time() - start_time, 2),
+                http_status=503,
+            )
+            return JSONResponse(status_code=status_code, content=payload)
         
         result = workflow.invoke(
             user_query=request.query.strip(),
             thread_id=request.thread_id
         )
-        
-        return {
-            "success": True,
-            "intent": result.get("intent", "unknown"),
-            "response": result.get("final_response", "응답을 생성할 수 없습니다."),
-            "execution_time": round(time.time() - start_time, 2),
-            # 새로운 UI의 디버그 패널을 위한 추가 데이터
-            "tool_results": result.get("tool_results"),
-            "structured_response": result.get("structured_response"),
-        }
-    except Exception as e:
-        return {
-            "success": False,
-            "error": str(e),
-            "execution_time": round(time.time() - start_time, 2),
-            "tool_results": None,
-            "structured_response": None,
-        }
+
+        payload, status_code = build_query_compat_response(
+            result,
+            execution_time=round(time.time() - start_time, 2),
+        )
+        return JSONResponse(status_code=status_code, content=payload)
+    except HTTPException:
+        raise
+    except Exception:
+        payload, status_code = build_public_error_response(
+            error_code="INTERNAL_ERROR",
+            execution_time=round(time.time() - start_time, 2),
+            http_status=503,
+        )
+        return JSONResponse(status_code=status_code, content=payload)
 
 
 if __name__ == "__main__":
