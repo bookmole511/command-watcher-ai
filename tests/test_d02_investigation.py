@@ -625,7 +625,28 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertIn("catch (err)", logout)
         self.assertIn("Sign out failed. Local session cleared.", logout)
         self.assertIn("gen !== sessionGen", logout)
-        self.assertIn("clearSessionUi()", logout)
+        start, rest = logout.split("var failed = false;", 1)
+        self.assertIn("clearSessionUi()", start)
+        self.assertIn('$("username").value = ""', start)
+        after = rest.split("if (gen !== sessionGen) return;", 1)[1]
+        self.assertNotIn("clearSessionUi()", after)
+        self.assertNotIn('$("username").value = ""', after)
+        self.assertIn("setStatus(message, failed)", after)
+
+    def test_mariadb_evidence_trigger_ddl_qualifies_auth_schema(self):
+        from src.access.schema import case_evidence_trigger_statements
+        statements = case_evidence_trigger_statements("mariadb", "watcher_auth_test")
+        joined = "\n".join(statements)
+        for action in ("update", "delete"):
+            trigger = f"trg_watcher_case_evidence_no_{action}"
+            self.assertIn(f"DROP TRIGGER IF EXISTS `watcher_auth_test`.`{trigger}`", joined)
+            self.assertIn(f"CREATE TRIGGER `watcher_auth_test`.`{trigger}`", joined)
+        self.assertIn("ON `watcher_auth_test`.`watcher_case_evidence`", joined)
+        sqlite = "\n".join(case_evidence_trigger_statements("sqlite", None))
+        self.assertIn("CREATE TRIGGER IF NOT EXISTS trg_watcher_case_evidence_no_update", sqlite)
+        self.assertIn("ON watcher_case_evidence", sqlite)
+        self.assertNotIn("watcher_auth_test", sqlite)
+        self.assertNotIn("`watcher_auth`.", sqlite)
 
     def test_chunked_body_without_content_length_over_limit_is_413(self):
         headers = {**self.headers(self.login()), "Content-Type": "application/json"}

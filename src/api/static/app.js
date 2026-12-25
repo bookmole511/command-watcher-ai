@@ -182,8 +182,6 @@
       message = "Sign out failed. Local session cleared.";
     }
     if (gen !== sessionGen) return;
-    clearSessionUi();
-    $("username").value = "";
     setStatus(message, failed);
   }
 
