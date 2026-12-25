@@ -1,8 +1,7 @@
 """D02 scoped alert list/detail/triage and case registration."""
 from __future__ import annotations
 
-from anyio.from_thread import run as run_async
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.requests import ClientDisconnect
@@ -43,17 +42,20 @@ def _parse_if_match(value: str | None) -> int | None:
     text = value.strip()
     if text.startswith("W/"):
         raise AccessFailure("INVALID_REQUEST", 422)
-    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
-        text = text[1:-1]
-    if not text.isdigit():
+    if len(text) < 2 or text[0] != '"' or text[-1] != '"':
         raise AccessFailure("INVALID_REQUEST", 422)
-    version = int(text)
+    inner = text[1:-1]
+    if not inner.isdigit():
+        raise AccessFailure("INVALID_REQUEST", 422)
+    version = int(inner)
     if version < 1:
         raise AccessFailure("INVALID_REQUEST", 422)
     return version
 
 
-def _json_body(request: Request, model):
+async def stream_limited_body(request: Request) -> bytes:
+    """Read the request body off the wire with an 8KB cap before any SQL runs."""
+    data = bytearray()
     declared = request.headers.get("content-length")
     if declared is not None:
         try:
@@ -64,20 +66,28 @@ def _json_body(request: Request, model):
             raise AccessFailure("INVALID_REQUEST", 422) from None
         if n > MAX_BODY_BYTES:
             raise AccessFailure("REQUEST_TOO_LARGE", 413)
-    cached = getattr(request, "_body", None)
-    if cached is None:
-        try:
-            cached = run_async(request.body)
-        except Exception:
-            raise AccessFailure("INVALID_REQUEST", 422) from None
-    data = cached
-    if not isinstance(data, (bytes, bytearray)):
-        raise AccessFailure("INVALID_REQUEST", 422)
-    if len(data) > MAX_BODY_BYTES:
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(data) + len(chunk) > MAX_BODY_BYTES:
+                raise AccessFailure("REQUEST_TOO_LARGE", 413)
+            data.extend(chunk)
+    except AccessFailure:
+        raise
+    except (ClientDisconnect, Exception):
+        raise AccessFailure("INVALID_REQUEST", 422) from None
+    raw = bytes(data)
+    request._body = raw
+    return raw
+
+
+def _json_model(raw: bytes, model):
+    if len(raw) > MAX_BODY_BYTES:
         raise AccessFailure("REQUEST_TOO_LARGE", 413)
     try:
-        return model.model_validate_json(bytes(data) or b"{}")
-    except (ValidationError, UnicodeError, ClientDisconnect, ValueError):
+        return model.model_validate_json(raw or b"{}")
+    except (ValidationError, UnicodeError, ValueError):
         raise AccessFailure("INVALID_REQUEST", 422) from None
 
 
@@ -126,8 +136,9 @@ def create_investigation_router():
 
     @router.patch("/alerts/{alert_id}")
     def alert_patch(request: Request, alert_id: str,
+                    raw: bytes = Depends(stream_limited_body),
                     scope_id: str | None = Query(default=None, max_length=128)):
-        body = _json_body(request, AlertPatchRequest)
+        body = _json_model(raw, AlertPatchRequest)
         expected = _expected_version(_parse_if_match(request.headers.get("if-match")), body)
         payload = investigation_for(request).patch_alert(
             alert_id, expected_version=expected, state=_triage_state(body), notes=body.notes,
@@ -135,8 +146,8 @@ def create_investigation_router():
         return JSONResponse(content=payload, headers={"ETag": f'"{payload["version"]}"'})
 
     @router.post("/cases")
-    def case_create(request: Request):
-        body = _json_body(request, CaseCreateRequest)
+    def case_create(request: Request, raw: bytes = Depends(stream_limited_body)):
+        body = _json_model(raw, CaseCreateRequest)
         payload = investigation_for(request).create_case(
             alert_id=body.alert_id, title=body.title, summary=body.summary,
             scope_id=body.scope_id, severity=body.severity, assignee=body.assignee)

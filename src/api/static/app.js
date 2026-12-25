@@ -2,6 +2,7 @@
   var token = null;
   var selected = null;
   var sessionGen = 0;
+  var resetting = false;
   var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
 
   function $(id) { return document.getElementById(id); }
@@ -32,10 +33,17 @@
   }
 
   function resetOnUnauthorized() {
-    token = null;
-    selected = null;
-    clearSessionUi();
-    setStatus("Authentication required.", true);
+    if (resetting) return;
+    resetting = true;
+    try {
+      bumpSession();
+      token = null;
+      selected = null;
+      clearSessionUi();
+      setStatus("Authentication required.", true);
+    } finally {
+      resetting = false;
+    }
   }
 
   async function api(path, options) {
@@ -153,19 +161,30 @@
 
   async function logout() {
     var previous = token;
-    bumpSession();
+    var gen = bumpSession();
     clearSessionUi();
     $("username").value = "";
+    var failed = false;
+    var message = "Signed out.";
     try {
       if (previous) {
-        await fetch("/api/v2/auth/logout", {
+        var response = await fetch("/api/v2/auth/logout", {
           method: "POST",
           headers: { Authorization: "Bearer " + previous }
         });
+        if (!response.ok) {
+          failed = true;
+          message = "Sign out failed. Local session cleared.";
+        }
       }
-    } catch (err) {}
+    } catch (err) {
+      failed = true;
+      message = "Sign out failed. Local session cleared.";
+    }
+    if (gen !== sessionGen) return;
     clearSessionUi();
-    setStatus("Signed out.");
+    $("username").value = "";
+    setStatus(message, failed);
   }
 
   async function refreshAlerts() {

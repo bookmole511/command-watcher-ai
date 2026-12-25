@@ -7,7 +7,7 @@ Alembic owns those tables.
 from sqlalchemy import (
     Boolean, Column, DateTime, Float, ForeignKey, ForeignKeyConstraint,
     Integer, JSON, Index, MetaData, String, Table, Text, UniqueConstraint,
-    text, CheckConstraint,
+    event as sqlalchemy_event, inspect, text, CheckConstraint,
 )
 from sqlalchemy.dialects import mysql
 
@@ -178,3 +178,72 @@ rule_hits = Table("rule_hits", detector_metadata,
     Column("evidence_ref", String(128)),
     Column("source", String(16), nullable=False),
     Column("created_at", UTC_DT, nullable=False), **OPTIONS)
+
+
+def _auth_schema_name(connection):
+    translate = connection.get_execution_options().get("schema_translate_map") or {}
+    if AUTH_SCHEMA in translate:
+        return translate[AUTH_SCHEMA]
+    return AUTH_SCHEMA
+
+
+def _qualified_auth_table(connection, name):
+    schema = _auth_schema_name(connection)
+    if connection.dialect.name == "sqlite":
+        return name if not schema else f'"{schema}"."{name}"'
+    if schema:
+        return f"`{schema}`.`{name}`"
+    return f"`{name}`"
+
+
+def _trigger_exists(connection, name):
+    dialect = connection.dialect.name
+    if dialect == "sqlite":
+        row = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name=?",
+            (name,)).first()
+        return row is not None
+    schema = _auth_schema_name(connection)
+    row = connection.exec_driver_sql(
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
+        "WHERE TRIGGER_SCHEMA=%s AND TRIGGER_NAME=%s",
+        (schema, name)).first()
+    return row is not None
+
+
+def _install_evidence_triggers(connection):
+    inspector = inspect(connection)
+    schema = None if connection.dialect.name == "sqlite" else _auth_schema_name(connection)
+    if "watcher_case_evidence" not in inspector.get_table_names(schema=schema):
+        return
+    table = _qualified_auth_table(connection, "watcher_case_evidence")
+    for action in ("UPDATE", "DELETE"):
+        trigger = f"trg_watcher_case_evidence_no_{action.lower()}"
+        if _trigger_exists(connection, trigger):
+            continue
+        if connection.dialect.name == "sqlite":
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER IF NOT EXISTS {trigger} "
+                f"BEFORE {action} ON {table} "
+                "BEGIN SELECT RAISE(ABORT, 'case_evidence is immutable'); END")
+        else:
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER {trigger} "
+                f"BEFORE {action} ON {table} "
+                "FOR EACH ROW "
+                "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'case_evidence is immutable'")
+
+
+def ensure_case_evidence_immutable(bind):
+    """Install read-only UPDATE/DELETE guards on watcher case evidence snapshots."""
+    from sqlalchemy.engine import Connection
+    if isinstance(bind, Connection):
+        _install_evidence_triggers(bind)
+        return
+    with bind.begin() as connection:
+        _install_evidence_triggers(connection)
+
+
+@sqlalchemy_event.listens_for(case_evidence, "after_create")
+def _install_case_evidence_triggers(target, connection, **_kwargs):
+    _install_evidence_triggers(connection)

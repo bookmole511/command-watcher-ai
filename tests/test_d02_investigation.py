@@ -7,13 +7,13 @@ import threading
 import unittest
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, insert, select, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import create_engine, delete, event, insert, select, update
+from sqlalchemy.exc import DatabaseError, OperationalError
 from unittest.mock import patch
 
 from src.access.schema import (
     AUTH_SCHEMA, alert_events, alert_notes, alerts, auth_metadata, case_evidence,
-    detections, event_metadata, events, rule_hits,
+    detections, ensure_case_evidence_immutable, event_metadata, events, rule_hits,
 )
 from src.api.access import AccessStore
 from src.api.main import create_app
@@ -43,6 +43,7 @@ class D02InvestigationTests(unittest.TestCase):
 
         auth_metadata.create_all(self.engine)
         event_metadata.create_all(self.engine)
+        ensure_case_evidence_immutable(self.engine)
         self.now = NOW
         self.store = AccessStore(self.engine, clock=lambda: self.now, session_seconds=60)
         self.alice = self.store.create_user("alice", PASSWORD)
@@ -458,6 +459,10 @@ class D02InvestigationTests(unittest.TestCase):
             **self.headers(self.login()), "If-Match": 'W/"1"'},
             json={"status": "assigned"})
         self.assertEqual(weak.status_code, 422, weak.text)
+        unquoted = self.client.patch("/api/v2/alerts/al-dup", headers={
+            **self.headers(self.login()), "If-Match": "1"},
+            json={"status": "assigned"})
+        self.assertEqual(unquoted.status_code, 422, unquoted.text)
 
     def test_case_list_paginates_in_the_database(self):
         headers = self.headers(self.login())
@@ -483,7 +488,9 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertIn("def case_create(", source)
         self.assertNotIn("async def alert_patch", source)
         self.assertNotIn("async def case_create", source)
-        self.assertNotIn("async def _json_body", source)
+        self.assertIn("async def stream_limited_body", source)
+        self.assertIn("request.stream()", source)
+        self.assertIn("Depends(stream_limited_body)", source)
 
     def test_case_evidence_snapshots_are_immutable(self):
         headers = self.headers(self.login())
@@ -504,8 +511,33 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertEqual(reread.status_code, 200, reread.text)
         self.assertEqual(reread.json()["evidence"][0]["snapshot"], original)
         source = (ROOT / "src" / "access" / "investigation.py").read_text(encoding="utf-8")
+        router = (ROOT / "src" / "api" / "investigation_router.py").read_text(encoding="utf-8")
         self.assertNotIn("update(case_evidence)", source)
         self.assertNotIn("delete(case_evidence)", source)
+        self.assertNotIn("def update_case", source)
+        self.assertNotIn("def delete_case", source)
+        self.assertNotIn('@router.patch("/cases', router)
+        self.assertNotIn('@router.delete("/cases', router)
+        self.assertNotIn("evidence/{", router)
+        evidence_id = case["evidence"][0]["evidence_id"]
+        self.assertIn(self.client.patch(
+            "/api/v2/cases/" + case["case_id"], headers=headers,
+            json={"title": "changed"}).status_code, (404, 405, 422))
+        self.assertIn(self.client.delete(
+            "/api/v2/cases/" + case["case_id"] + "/evidence/" + evidence_id,
+            headers=headers).status_code, (404, 405))
+        with self.assertRaises(DatabaseError):
+            with self.engine.begin() as conn:
+                conn.execute(update(case_evidence).where(
+                    case_evidence.c.evidence_id == evidence_id).values(reason="tamper"))
+        with self.assertRaises(DatabaseError):
+            with self.engine.begin() as conn:
+                conn.execute(delete(case_evidence).where(
+                    case_evidence.c.evidence_id == evidence_id))
+        stored = self.client.get("/api/v2/cases/" + case["case_id"] + "?scope_id=a", headers=headers)
+        self.assertEqual(stored.status_code, 200, stored.text)
+        self.assertEqual(stored.json()["evidence"][0]["snapshot"], original)
+        self.assertEqual(stored.json()["evidence"][0]["reason"], "alert_registration")
 
     def test_rule_hits_do_not_cross_mix_detections(self):
         occurred = NOW.replace(tzinfo=None)
@@ -527,6 +559,116 @@ class D02InvestigationTests(unittest.TestCase):
         by_detection = {item["detection"]["detection_id"]: item for item in detail.json()["evidence"]}
         self.assertEqual({hit["rule_id"] for hit in by_detection["det-dup"]["rule_hits"]}, {"POL-020"})
         self.assertEqual({hit["rule_id"] for hit in by_detection["det-dup-2"]["rule_hits"]}, {"POL-099"})
+
+    def test_mariadb_1020_exhausted_unchanged_version_returns_503(self):
+        from src.access.investigation import InvestigationRepository
+        token = self.login()
+        headers = self.headers(token)
+        original = InvestigationRepository._run
+        writes = {"count": 0}
+
+        def wrapped(repo, operation, action, **kwargs):
+            if operation == "alerts.triage":
+                writes["count"] += 1
+                raise OperationalError(
+                    "UPDATE alerts", {},
+                    Exception(1020, "Record has changed since last read in table 'alerts'"))
+            return original(repo, operation, action, **kwargs)
+
+        with patch.object(InvestigationRepository, "_run", wrapped):
+            response = self.client.patch("/api/v2/alerts/al-dup?scope_id=a", headers=headers,
+                                         json={"expected_version": 1, "status": "investigating"})
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(response.json()["code"], "ACCESS_STORE_UNAVAILABLE")
+        self.assertGreaterEqual(writes["count"], 3)
+        detail = self.client.get("/api/v2/alerts/al-dup?scope_id=a", headers=headers)
+        self.assertEqual(detail.json()["version"], 1)
+        self.assertEqual(detail.json()["state"], "open")
+
+    def test_multi_user_multi_connection_concurrent_patch(self):
+        frank = self.store.create_user("frank", PASSWORD)
+        self.store.grant(frank, scope_id="a", host_id="h1", actor_id="x", role="analyst")
+        self.store.grant(frank, scope_id="a", host_id="h1", actor_id="x", role="assigner")
+        alice = TestClient(create_app(self.store), raise_server_exceptions=False)
+        other = TestClient(create_app(self.store), raise_server_exceptions=False)
+        self.addCleanup(alice.close)
+        self.addCleanup(other.close)
+        alice_token = alice.post("/api/v2/auth/login", json={
+            "username": "alice", "password": PASSWORD}).json()["access_token"]
+        frank_token = other.post("/api/v2/auth/login", json={
+            "username": "frank", "password": PASSWORD}).json()["access_token"]
+        results = []
+
+        def worker(client, token):
+            results.append(client.patch(
+                "/api/v2/alerts/al-dup?scope_id=a",
+                headers=self.headers(token),
+                json={"expected_version": 1, "status": "assigned"}).status_code)
+
+        threads = [
+            threading.Thread(target=worker, args=(alice, alice_token)),
+            threading.Thread(target=worker, args=(other, frank_token)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(results), [200, 412])
+
+    def test_ui_401_reset_and_logout_are_generation_safe(self):
+        app_js = (ROOT / "src" / "api" / "static" / "app.js").read_text(encoding="utf-8")
+        reset = app_js.split("function resetOnUnauthorized()", 1)[1].split("async function api", 1)[0]
+        self.assertIn("bumpSession()", reset)
+        self.assertIn("resetting", reset)
+        logout = app_js.split("async function logout()", 1)[1].split("async function refreshAlerts", 1)[0]
+        self.assertIn("response.ok", logout)
+        self.assertIn("catch (err)", logout)
+        self.assertIn("Sign out failed. Local session cleared.", logout)
+        self.assertIn("gen !== sessionGen", logout)
+        self.assertIn("clearSessionUi()", logout)
+
+    def test_chunked_body_without_content_length_over_limit_is_413(self):
+        headers = {**self.headers(self.login()), "Content-Type": "application/json"}
+
+        def chunks():
+            yield b'{"alert_id":"al-dup","title":"'
+            yield b"x" * 9000
+            yield b'","summary":"too-big"}'
+
+        response = self.client.post("/api/v2/cases", headers=headers, content=chunks())
+        self.assertEqual(response.status_code, 413, response.text)
+        self.assertEqual(response.json()["code"], "REQUEST_TOO_LARGE")
+        self.assertEqual(self.client.get("/api/v2/cases", headers=self.headers(self.login())).json()["total"], 0)
+
+    def test_empty_rule_ids_match_zero_hits(self):
+        with self.engine.begin() as conn:
+            conn.execute(update(detections).where(
+                detections.c.scope_id == "a", detections.c.detection_id == "det-dup"
+            ).values(rule_ids=[]))
+        detail = self.client.get("/api/v2/alerts/al-dup?scope_id=a",
+                                 headers=self.headers(self.login()))
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(detail.json()["evidence"][0]["rule_hits"], [])
+
+    def test_multi_host_alert_searchable_by_one_host_when_fully_authorized(self):
+        self._seed_mixed_alert()
+        erin = self.store.create_user("erin", PASSWORD)
+        self.store.grant(erin, scope_id="a", host_id=None, actor_id=None, role="analyst")
+        alice = self.headers(self.login("alice"))
+        wildcard = self.headers(self.login("erin"))
+        alice_list = self.client.get("/api/v2/alerts?host_id=h1", headers=alice).json()
+        self.assertNotIn("al-mix", {item["alert_id"] for item in alice_list["items"]})
+        by_host = self.client.get("/api/v2/alerts?host_id=h1", headers=wildcard)
+        self.assertEqual(by_host.status_code, 200, by_host.text)
+        self.assertIn("al-mix", {item["alert_id"] for item in by_host.json()["items"]})
+        by_other_host = self.client.get("/api/v2/alerts?host_id=h2", headers=wildcard)
+        self.assertIn("al-mix", {item["alert_id"] for item in by_other_host.json()["items"]})
+        by_actor = self.client.get("/api/v2/alerts?actor_id=x", headers=wildcard)
+        self.assertIn("al-mix", {item["alert_id"] for item in by_actor.json()["items"]})
+        detail = self.client.get("/api/v2/alerts/al-mix?scope_id=a", headers=wildcard)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        hosts = {item["event"]["host_id"] for item in detail.json()["evidence"]}
+        self.assertEqual(hosts, {"h1", "h2"})
 
 
 if __name__ == "__main__":

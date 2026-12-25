@@ -194,13 +194,6 @@ class InvestigationRepository:
                              events.c.event_id == detections.c.event_id)
             )).group_by(alert_events.c.scope_id, alert_events.c.alert_id)
         ).subquery()
-        allowed_cond = [_grant_terms(ctx, roles)]
-        if scope_id is not None:
-            allowed_cond.append(events.c.scope_id == scope_id)
-        if host_id is not None:
-            allowed_cond.append(events.c.host_id == host_id)
-        if actor_id is not None:
-            allowed_cond.append(events.c.actor_id == actor_id)
         allowed = (
             select(alert_events.c.scope_id, alert_events.c.alert_id,
                    func.count().label("allowed_count"))
@@ -210,17 +203,40 @@ class InvestigationRepository:
             ).join(
                 events, and_(events.c.scope_id == detections.c.scope_id,
                              events.c.event_id == detections.c.event_id)
-            )).where(*allowed_cond)
+            )).where(_grant_terms(ctx, roles))
             .group_by(alert_events.c.scope_id, alert_events.c.alert_id)
         ).subquery()
-        return (
+        authorized = (
             select(linked.c.scope_id, linked.c.alert_id)
             .select_from(linked.join(
                 allowed, and_(linked.c.scope_id == allowed.c.scope_id,
                               linked.c.alert_id == allowed.c.alert_id)
             )).where(linked.c.linked_count == allowed.c.allowed_count,
                      allowed.c.allowed_count > 0)
+        ).subquery()
+        search = [authorized.c.scope_id == alert_events.c.scope_id,
+                  authorized.c.alert_id == alert_events.c.alert_id,
+                  _grant_terms(ctx, roles)]
+        if scope_id is not None:
+            search.append(events.c.scope_id == scope_id)
+        if host_id is not None:
+            search.append(events.c.host_id == host_id)
+        if actor_id is not None:
+            search.append(events.c.actor_id == actor_id)
+        matched = (
+            select(alert_events.c.scope_id, alert_events.c.alert_id)
+            .select_from(alert_events.join(
+                detections, and_(detections.c.scope_id == alert_events.c.scope_id,
+                                 detections.c.detection_id == alert_events.c.detection_id)
+            ).join(
+                events, and_(events.c.scope_id == detections.c.scope_id,
+                             events.c.event_id == detections.c.event_id)
+            ).join(
+                authorized, and_(authorized.c.scope_id == alert_events.c.scope_id,
+                                 authorized.c.alert_id == alert_events.c.alert_id)
+            )).where(*search).distinct()
         )
+        return matched
 
     def _alert_row(self, conn, ctx, alert_id, *, roles, scope_id=None, lock=False):
         visible = self._visible_alert_ids(ctx, roles=roles, scope_id=scope_id).subquery()
@@ -266,10 +282,12 @@ class InvestigationRepository:
             except ValueError:
                 allowed_ids = []
         allowed = {str(item) for item in allowed_ids}
+        if not allowed:
+            return []
         version = detection.get("rule_version")
         hits = []
         for hit in rows:
-            if allowed and hit["rule_id"] not in allowed:
+            if hit["rule_id"] not in allowed:
                 continue
             if version and hit["rule_version"] != version:
                 continue
@@ -373,7 +391,7 @@ class InvestigationRepository:
             if int(row["lock_version"]) != expected_version:
                 return _PRECONDITION
             return {"retry": True, "version": int(row["lock_version"])}
-        return self._run("alerts.triage", read, roles=READ_ROLES, require_roles=TRIAGE_ROLES)
+        return self._run("alerts.triage.recheck", read, roles=READ_ROLES, require_roles=TRIAGE_ROLES)
 
     def patch_alert(self, alert_id, *, expected_version, state=None, notes=None,
                     assignee=None, scope_id=None):
@@ -442,7 +460,7 @@ class InvestigationRepository:
                 if isinstance(recheck, dict) and recheck.get("retry"):
                     continue
                 return recheck
-        raise AccessFailure("PRECONDITION_FAILED", 412) from last_conflict
+        raise AccessFailure("ACCESS_STORE_UNAVAILABLE", 503) from last_conflict
 
     def _case_visible(self, conn, ctx, case_row):
         evidence_rows = conn.execute(select(case_evidence).where(
