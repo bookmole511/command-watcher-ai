@@ -49,7 +49,7 @@ ERRORS={
 
 
 def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnalysisExecutor|None=None):
-    app=FastAPI(title="Command Watcher AI")
+    app=FastAPI(title="Command Watcher AI", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.access_store=access_store
     app.state.access_lock=Lock()
     app.state.login_limiter=LoginLimiter()

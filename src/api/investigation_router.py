@@ -1,6 +1,7 @@
 """D02 scoped alert list/detail/triage and case registration."""
 from __future__ import annotations
 
+from anyio.from_thread import run as run_async
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
@@ -41,7 +42,7 @@ def _parse_if_match(value: str | None) -> int | None:
         return None
     text = value.strip()
     if text.startswith("W/"):
-        text = text[2:].strip()
+        raise AccessFailure("INVALID_REQUEST", 422)
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1]
     if not text.isdigit():
@@ -52,8 +53,7 @@ def _parse_if_match(value: str | None) -> int | None:
     return version
 
 
-async def _json_body(request: Request, model):
-    data = bytearray()
+def _json_body(request: Request, model):
     declared = request.headers.get("content-length")
     if declared is not None:
         try:
@@ -64,14 +64,39 @@ async def _json_body(request: Request, model):
             raise AccessFailure("INVALID_REQUEST", 422) from None
         if n > MAX_BODY_BYTES:
             raise AccessFailure("REQUEST_TOO_LARGE", 413)
+    cached = getattr(request, "_body", None)
+    if cached is None:
+        try:
+            cached = run_async(request.body)
+        except Exception:
+            raise AccessFailure("INVALID_REQUEST", 422) from None
+    data = cached
+    if not isinstance(data, (bytes, bytearray)):
+        raise AccessFailure("INVALID_REQUEST", 422)
+    if len(data) > MAX_BODY_BYTES:
+        raise AccessFailure("REQUEST_TOO_LARGE", 413)
     try:
-        async for chunk in request.stream():
-            if len(data) + len(chunk) > MAX_BODY_BYTES:
-                raise AccessFailure("REQUEST_TOO_LARGE", 413)
-            data.extend(chunk)
         return model.model_validate_json(bytes(data) or b"{}")
     except (ValidationError, UnicodeError, ClientDisconnect, ValueError):
         raise AccessFailure("INVALID_REQUEST", 422) from None
+
+
+def _expected_version(header_version, body: AlertPatchRequest) -> int:
+    if body.expected_version is not None and body.version is not None:
+        if body.expected_version != body.version:
+            raise AccessFailure("INVALID_REQUEST", 422)
+    body_version = body.expected_version if body.expected_version is not None else body.version
+    if header_version is None and body_version is None:
+        raise AccessFailure("INVALID_REQUEST", 422)
+    if header_version is not None and body_version is not None and header_version != body_version:
+        raise AccessFailure("INVALID_REQUEST", 422)
+    return header_version if header_version is not None else body_version
+
+
+def _triage_state(body: AlertPatchRequest) -> str | None:
+    if body.state is not None and body.status is not None and body.state != body.status:
+        raise AccessFailure("INVALID_REQUEST", 422)
+    return body.state if body.state is not None else body.status
 
 
 def create_investigation_router():
@@ -100,25 +125,18 @@ def create_investigation_router():
         return JSONResponse(content=payload, headers={"ETag": f'"{payload["version"]}"'})
 
     @router.patch("/alerts/{alert_id}")
-    async def alert_patch(request: Request, alert_id: str,
-                          scope_id: str | None = Query(default=None, max_length=128)):
-        body = await _json_body(request, AlertPatchRequest)
-        header_version = _parse_if_match(request.headers.get("if-match"))
-        body_version = body.expected_version if body.expected_version is not None else body.version
-        if header_version is None and body_version is None:
-            raise AccessFailure("INVALID_REQUEST", 422)
-        if header_version is not None and body_version is not None and header_version != body_version:
-            raise AccessFailure("INVALID_REQUEST", 422)
-        expected = header_version if header_version is not None else body_version
-        state = body.state if body.state is not None else body.status
+    def alert_patch(request: Request, alert_id: str,
+                    scope_id: str | None = Query(default=None, max_length=128)):
+        body = _json_body(request, AlertPatchRequest)
+        expected = _expected_version(_parse_if_match(request.headers.get("if-match")), body)
         payload = investigation_for(request).patch_alert(
-            alert_id, expected_version=expected, state=state, notes=body.notes,
+            alert_id, expected_version=expected, state=_triage_state(body), notes=body.notes,
             assignee=body.assignee, scope_id=scope_id)
         return JSONResponse(content=payload, headers={"ETag": f'"{payload["version"]}"'})
 
     @router.post("/cases")
-    async def case_create(request: Request):
-        body = await _json_body(request, CaseCreateRequest)
+    def case_create(request: Request):
+        body = _json_body(request, CaseCreateRequest)
         payload = investigation_for(request).create_case(
             alert_id=body.alert_id, title=body.title, summary=body.summary,
             scope_id=body.scope_id, severity=body.severity, assignee=body.assignee)

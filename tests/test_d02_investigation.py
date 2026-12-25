@@ -8,10 +8,12 @@ import unittest
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, insert, select, update
+from sqlalchemy.exc import OperationalError
+from unittest.mock import patch
 
 from src.access.schema import (
-    AUTH_SCHEMA, alert_events, alerts, auth_metadata, case_evidence, detections,
-    event_metadata, events, rule_hits,
+    AUTH_SCHEMA, alert_events, alert_notes, alerts, auth_metadata, case_evidence,
+    detections, event_metadata, events, rule_hits,
 )
 from src.api.access import AccessStore
 from src.api.main import create_app
@@ -336,6 +338,197 @@ class D02InvestigationTests(unittest.TestCase):
         with self.engine.connect() as conn:
             self.assertEqual(conn.scalar(select(case_evidence.c.evidence_id)), None)
 
+    def _seed_mixed_alert(self):
+        occurred = NOW.replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            conn.execute(insert(alert_notes).values(
+                scope_id="a", alert_id="al-mix", notes="secret-mixed-notes",
+                updated_by=self.alice, updated_at=occurred))
+            self._alert_bundle(conn, scope="a", event_id="evt-dup", detection_id="det-dup",
+                               alert_id="al-mix", publication="pub.al-mix", grouping="grp.al-mix")
+            self._alert_bundle(conn, scope="a", event_id="evt-adj", detection_id="det-adj",
+                               alert_id="al-mix", publication="pub.al-mix", grouping="grp.al-mix",
+                               severity="Medium")
+
+    def test_cross_scope_write_requires_matching_grant(self):
+        dana = self.store.create_user("dana", PASSWORD)
+        self.store.grant(dana, scope_id="a", host_id="h1", actor_id="x", role="analyst")
+        self.store.grant(dana, scope_id="a", host_id="h1", actor_id="x", role="assigner")
+        self.store.grant(dana, scope_id="a", host_id="h1", actor_id="x", role="investigator")
+        self.store.grant(dana, scope_id="b", host_id=None, actor_id=None, role="analyst")
+        headers = self.headers(self.login("dana"))
+        self.assertEqual(self.client.get("/api/v2/alerts/al-b?scope_id=b", headers=headers).status_code, 200)
+        patch = self.client.patch("/api/v2/alerts/al-b?scope_id=b", headers=headers,
+                                  json={"expected_version": 1, "status": "assigned"})
+        self.assertIn(patch.status_code, (403, 404), patch.text)
+        created = self.client.post("/api/v2/cases", headers=headers, json={
+            "alert_id": "al-b", "scope_id": "b", "title": "cross-write", "summary": "no"})
+        self.assertIn(created.status_code, (403, 404), created.text)
+        allowed = self.client.patch("/api/v2/alerts/al-dup?scope_id=a", headers=headers,
+                                    json={"expected_version": 1, "status": "assigned"})
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+
+    def test_mixed_permission_alert_fails_closed(self):
+        self._seed_mixed_alert()
+        headers = self.headers(self.login("alice"))
+        listed = self.client.get("/api/v2/alerts", headers=headers).json()
+        self.assertNotIn("al-mix", {item["alert_id"] for item in listed["items"]})
+        self.assertNotIn("secret-mixed-notes", str(listed))
+        detail = self.client.get("/api/v2/alerts/al-mix?scope_id=a", headers=headers)
+        self.assertEqual(detail.status_code, 404, detail.text)
+        self.assertNotIn("secret-mixed-notes", detail.text)
+        patched = self.client.patch("/api/v2/alerts/al-mix?scope_id=a", headers=headers,
+                                    json={"expected_version": 1, "status": "assigned",
+                                          "notes": "overwrite"})
+        self.assertEqual(patched.status_code, 404, patched.text)
+        created = self.client.post("/api/v2/cases", headers=headers, json={
+            "alert_id": "al-mix", "scope_id": "a", "title": "mixed", "summary": "no"})
+        self.assertEqual(created.status_code, 404, created.text)
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.scalar(select(alert_notes.c.notes).where(
+                alert_notes.c.alert_id == "al-mix")), "secret-mixed-notes")
+
+    def test_mariadb_1020_rechecks_version_and_returns_412(self):
+        from src.access.investigation import InvestigationRepository, snapshot_conflict
+        self.assertTrue(snapshot_conflict(OperationalError(
+            "UPDATE alerts", {}, Exception(1020, "Record has changed since last read in table 'alerts'"))))
+        token = self.login()
+        headers = self.headers(token)
+        original = InvestigationRepository._run
+        state = {"raised": False}
+
+        def wrapped(repo, operation, action, **kwargs):
+            if operation == "alerts.triage" and not state["raised"]:
+                state["raised"] = True
+                with self.engine.begin() as conn:
+                    conn.execute(update(alerts).where(
+                        alerts.c.scope_id == "a", alerts.c.alert_id == "al-dup"
+                    ).values(lock_version=2, state="assigned"))
+                raise OperationalError(
+                    "UPDATE alerts", {},
+                    Exception(1020, "Record has changed since last read in table 'alerts'"))
+            return original(repo, operation, action, **kwargs)
+
+        with patch.object(InvestigationRepository, "_run", wrapped):
+            response = self.client.patch("/api/v2/alerts/al-dup?scope_id=a", headers=headers,
+                                         json={"expected_version": 1, "status": "investigating"})
+        self.assertEqual(response.status_code, 412, response.text)
+        self.assertEqual(response.json()["code"], "PRECONDITION_FAILED")
+
+        results = []
+
+        def worker():
+            results.append(self.client.patch(
+                "/api/v2/alerts/al-dup?scope_id=a", headers=headers,
+                json={"expected_version": 2, "status": "investigating"}).status_code)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(results), [200, 412])
+
+    def test_ui_passes_scope_id_and_docs_are_disabled(self):
+        app_js = (ROOT / "src" / "api" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("scope_id", app_js)
+        self.assertIn("alertUrl", app_js)
+        self.assertIn("AbortController", app_js)
+        self.assertIn("sessionGen", app_js)
+        self.assertIn("resetOnUnauthorized", app_js)
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 404, path)
+            self.assertNotIn("cdn.", response.text.lower())
+            self.assertNotIn("https://", response.text.lower())
+            self.assertNotIn("http://", response.text.lower())
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertNotIn("cdn.", home.text.lower())
+
+    def test_conflicting_version_and_state_fields_are_rejected(self):
+        headers = {**self.headers(self.login()), "If-Match": '"1"'}
+        conflict_version = self.client.patch("/api/v2/alerts/al-dup", headers=headers, json={
+            "expected_version": 1, "version": 2, "status": "assigned"})
+        self.assertEqual(conflict_version.status_code, 422, conflict_version.text)
+        conflict_state = self.client.patch("/api/v2/alerts/al-dup", headers=headers, json={
+            "expected_version": 1, "state": "assigned", "status": "investigating"})
+        self.assertEqual(conflict_state.status_code, 422, conflict_state.text)
+        weak = self.client.patch("/api/v2/alerts/al-dup", headers={
+            **self.headers(self.login()), "If-Match": 'W/"1"'},
+            json={"status": "assigned"})
+        self.assertEqual(weak.status_code, 422, weak.text)
+
+    def test_case_list_paginates_in_the_database(self):
+        headers = self.headers(self.login())
+        for index in range(3):
+            created = self.client.post("/api/v2/cases", headers=headers, json={
+                "alert_id": "al-dup", "scope_id": "a",
+                "title": f"case-{index}", "summary": "page"})
+            self.assertEqual(created.status_code, 201, created.text)
+        page = self.client.get("/api/v2/cases?limit=1&offset=1", headers=headers)
+        self.assertEqual(page.status_code, 200, page.text)
+        body = page.json()
+        self.assertEqual(body["total"], 3)
+        self.assertEqual(body["limit"], 1)
+        self.assertEqual(body["offset"], 1)
+        self.assertEqual(len(body["items"]), 1)
+        source = (ROOT / "src" / "access" / "investigation.py").read_text(encoding="utf-8")
+        self.assertIn(".limit(limit).offset(offset)", source)
+        self.assertNotIn("visible[offset:offset + limit]", source)
+
+    def test_write_handlers_are_sync(self):
+        source = (ROOT / "src" / "api" / "investigation_router.py").read_text(encoding="utf-8")
+        self.assertIn("def alert_patch(", source)
+        self.assertIn("def case_create(", source)
+        self.assertNotIn("async def alert_patch", source)
+        self.assertNotIn("async def case_create", source)
+        self.assertNotIn("async def _json_body", source)
+
+    def test_case_evidence_snapshots_are_immutable(self):
+        headers = self.headers(self.login())
+        created = self.client.post("/api/v2/cases", headers=headers, json={
+            "alert_id": "al-dup", "scope_id": "a", "title": "immutable", "summary": "keep"})
+        self.assertEqual(created.status_code, 201, created.text)
+        case = created.json()
+        original = case["evidence"][0]["snapshot"]
+        with self.engine.begin() as conn:
+            conn.execute(update(events).where(events.c.event_id == "evt-dup",
+                                              events.c.scope_id == "a").values(
+                command_redacted="changed-after-registration"))
+            conn.execute(update(alerts).where(alerts.c.alert_id == "al-dup",
+                                              alerts.c.scope_id == "a").values(state="investigating"))
+            conn.execute(update(detections).where(detections.c.detection_id == "det-dup",
+                                                  detections.c.scope_id == "a").values(score=0.11))
+        reread = self.client.get("/api/v2/cases/" + case["case_id"] + "?scope_id=a", headers=headers)
+        self.assertEqual(reread.status_code, 200, reread.text)
+        self.assertEqual(reread.json()["evidence"][0]["snapshot"], original)
+        source = (ROOT / "src" / "access" / "investigation.py").read_text(encoding="utf-8")
+        self.assertNotIn("update(case_evidence)", source)
+        self.assertNotIn("delete(case_evidence)", source)
+
+    def test_rule_hits_do_not_cross_mix_detections(self):
+        occurred = NOW.replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            conn.execute(insert(detections).values(
+                scope_id="a", detection_id="det-dup-2", event_id="evt-dup", generation="g-2",
+                rule_version="1", status="complete", score=0.4, decision="alert",
+                rule_ids=["POL-099"], missing_signals=[], evidence_ids=["evt-dup"],
+                created_at=occurred))
+            conn.execute(insert(alert_events).values(
+                scope_id="a", alert_id="al-dup", detection_id="det-dup-2", created_at=occurred))
+            conn.execute(insert(rule_hits).values(
+                scope_id="a", rule_hit_id="hit-det-dup-2", event_id="evt-dup",
+                rule_id="POL-099", rule_version="1", severity="High", source="detection",
+                created_at=occurred))
+        detail = self.client.get("/api/v2/alerts/al-dup?scope_id=a",
+                                 headers=self.headers(self.login()))
+        self.assertEqual(detail.status_code, 200, detail.text)
+        by_detection = {item["detection"]["detection_id"]: item for item in detail.json()["evidence"]}
+        self.assertEqual({hit["rule_id"] for hit in by_detection["det-dup"]["rule_hits"]}, {"POL-020"})
+        self.assertEqual({hit["rule_id"] for hit in by_detection["det-dup-2"]["rule_hits"]}, {"POL-099"})
+
 
 if __name__ == "__main__":
     unittest.main()
+

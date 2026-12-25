@@ -1,6 +1,8 @@
 (function () {
   var token = null;
   var selected = null;
+  var sessionGen = 0;
+  var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
 
   function $(id) { return document.getElementById(id); }
 
@@ -10,16 +12,54 @@
     el.className = isError ? "error" : "muted";
   }
 
+  function bumpSession() {
+    sessionGen += 1;
+    if (controller) controller.abort();
+    controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    return sessionGen;
+  }
+
+  function staleError() {
+    var error = new Error("stale");
+    error.stale = true;
+    return error;
+  }
+
   function authHeaders(extra) {
     var headers = extra || {};
     if (token) headers.Authorization = "Bearer " + token;
     return headers;
   }
 
+  function resetOnUnauthorized() {
+    token = null;
+    selected = null;
+    clearSessionUi();
+    setStatus("Authentication required.", true);
+  }
+
   async function api(path, options) {
-    var response = await fetch(path, options || {});
+    var gen = sessionGen;
+    options = options || {};
+    if (controller) options.signal = controller.signal;
+    var response;
+    try {
+      response = await fetch(path, options);
+    } catch (err) {
+      if (err && err.name === "AbortError") throw staleError();
+      throw err;
+    }
+    if (gen !== sessionGen) throw staleError();
     var body = null;
     try { body = await response.json(); } catch (err) { body = null; }
+    if (gen !== sessionGen) throw staleError();
+    if (response.status === 401) {
+      resetOnUnauthorized();
+      var unauthorized = new Error(body && body.message ? body.message : "Authentication required.");
+      unauthorized.status = 401;
+      unauthorized.code = body && body.code;
+      throw unauthorized;
+    }
     if (!response.ok) {
       var message = body && body.message ? body.message : "Request failed.";
       var error = new Error(message);
@@ -68,8 +108,19 @@
     return el;
   }
 
+  function alertUrl(alertId, scopeId) {
+    var path = "/api/v2/alerts/" + encodeURIComponent(alertId);
+    if (scopeId) path += "?scope_id=" + encodeURIComponent(scopeId);
+    return path;
+  }
+
+  function ignoreFailure(err) {
+    return err && (err.stale || err.status === 401);
+  }
+
   async function login(event) {
     event.preventDefault();
+    bumpSession();
     try {
       var result = await api("/api/v2/auth/login", {
         method: "POST",
@@ -94,17 +145,26 @@
       await refreshAlerts();
       setStatus("Signed in.");
     } catch (err) {
+      if (ignoreFailure(err)) return;
       clearSessionUi();
       setStatus(err.message, true);
     }
   }
 
   async function logout() {
-    try {
-      if (token) await api("/api/v2/auth/logout", { method: "POST", headers: authHeaders() });
-    } catch (err) {}
+    var previous = token;
+    bumpSession();
     clearSessionUi();
     $("username").value = "";
+    try {
+      if (previous) {
+        await fetch("/api/v2/auth/logout", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + previous }
+        });
+      }
+    } catch (err) {}
+    clearSessionUi();
     setStatus("Signed out.");
   }
 
@@ -127,19 +187,20 @@
       button.type = "button";
       button.className = "secondary";
       button.textContent = "Open";
-      button.addEventListener("click", function () { openAlert(item.alert_id); });
+      button.addEventListener("click", function () { openAlert(item.alert_id, item.scope_id); });
       action.appendChild(button);
       tr.appendChild(action);
       body.appendChild(tr);
     });
   }
 
-  async function openAlert(alertId) {
+  async function openAlert(alertId, scopeId) {
     try {
-      selected = await api("/api/v2/alerts/" + encodeURIComponent(alertId), { headers: authHeaders() });
+      selected = await api(alertUrl(alertId, scopeId), { headers: authHeaders() });
       renderDetail(selected);
       setStatus("Alert loaded.");
     } catch (err) {
+      if (ignoreFailure(err)) return;
       setStatus(err.message, true);
     }
   }
@@ -148,7 +209,7 @@
     var root = $("detail");
     root.replaceChildren();
     root.appendChild(textNode("h2", "Alert " + alert.alert_id));
-    root.appendChild(textNode("p", "State " + alert.state + " · severity " + alert.severity + " · version " + alert.version));
+    root.appendChild(textNode("p", "Scope " + alert.scope_id + " · state " + alert.state + " · severity " + alert.severity + " · version " + alert.version));
     if (alert.notes) {
       var notes = document.createElement("div");
       notes.className = "card";
@@ -176,7 +237,7 @@
     event.preventDefault();
     if (!selected) return;
     try {
-      selected = await api("/api/v2/alerts/" + encodeURIComponent(selected.alert_id), {
+      selected = await api(alertUrl(selected.alert_id, selected.scope_id), {
         method: "PATCH",
         headers: authHeaders({
           "Content-Type": "application/json",
@@ -192,6 +253,7 @@
       await refreshAlerts();
       setStatus("Alert updated.");
     } catch (err) {
+      if (ignoreFailure(err)) return;
       setStatus(err.status === 412 ? "Stale version. Reload the alert." : err.message, true);
     }
   }
@@ -205,6 +267,7 @@
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           alert_id: selected.alert_id,
+          scope_id: selected.scope_id,
           title: $("case-title").value,
           summary: $("case-summary").value
         })
@@ -212,6 +275,7 @@
       $("case-result").textContent = "Registered " + created.case_id + " with " + created.evidence.length + " evidence snapshot(s).";
       setStatus("Case registered.");
     } catch (err) {
+      if (ignoreFailure(err)) return;
       setStatus(err.message, true);
     }
   }
@@ -219,7 +283,11 @@
   document.addEventListener("DOMContentLoaded", function () {
     $("login-form").addEventListener("submit", login);
     $("logout").addEventListener("click", logout);
-    $("refresh").addEventListener("click", function () { refreshAlerts().catch(function (err) { setStatus(err.message, true); }); });
+    $("refresh").addEventListener("click", function () {
+      refreshAlerts().catch(function (err) {
+        if (!ignoreFailure(err)) setStatus(err.message, true);
+      });
+    });
     $("triage-form").addEventListener("submit", saveTriage);
     $("case-form").addEventListener("submit", registerCase);
     clearSessionUi();
