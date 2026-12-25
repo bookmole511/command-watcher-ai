@@ -6,7 +6,6 @@ import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -480,32 +479,35 @@ class QueryApiContractTests(unittest.TestCase):
         self.workflow_result = _complete_state()
         self.workflow_error = None
 
-        class StubWorkflow:
-            def __init__(self, outer):
-                self.outer = outer
+        from sqlalchemy import create_engine
+        from sqlalchemy.pool import StaticPool
+        from src.access.schema import AUTH_SCHEMA, auth_metadata
+        from src.api.access import AccessStore
+        from src.api.main import create_app
 
-            def invoke(self, user_query, thread_id="default"):
-                if self.outer.workflow_error is not None:
-                    raise self.outer.workflow_error
-                result = dict(self.outer.workflow_result)
-                result["user_query"] = user_query
-                return result
+        self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                                    poolclass=StaticPool,
+                                    execution_options={"schema_translate_map": {AUTH_SCHEMA: None}})
+        auth_metadata.create_all(self.engine)
+        store = AccessStore(self.engine)
+        uid = store.create_user("analyst", "synthetic test password")
+        store.grant(uid, scope_id="ops", host_id=None, actor_id=None, role="analyst")
 
-        self.patches = [
-            patch("src.api.main.create_chat_ollama", return_value=object()),
-            patch("src.api.main.CommandWatcherWorkflow", return_value=StubWorkflow(self)),
-        ]
-        for item in self.patches:
-            item.start()
-        from src.api.main import app
+        def executor(user_query, repository):
+            if self.workflow_error is not None:
+                raise self.workflow_error
+            return {**self.workflow_result, "user_query": user_query}
 
-        self.client_cm = TestClient(app)
+        self.client_cm = TestClient(create_app(store, executor))
         self.client = self.client_cm.__enter__()
+        token = self.client.post("/api/v2/auth/login", json={
+            "username": "analyst", "password": "synthetic test password"
+        }).json()["access_token"]
+        self.client.headers.update({"Authorization": f"Bearer {token}"})
 
     def tearDown(self):
         self.client_cm.__exit__(None, None, None)
-        for item in self.patches:
-            item.stop()
+        self.engine.dispose()
 
     def test_success_keeps_required_query_fields(self):
         response = self.client.post("/query", json={"query": "전체 사용자 수 알려줘"})

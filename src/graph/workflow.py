@@ -5,7 +5,6 @@ Router → Conditional Routing → Specialized Agent
 """
 
 from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import MemorySaver
 from typing import Dict, Any, Optional
 
 # Agent 임포트
@@ -51,7 +50,7 @@ class CommandWatcherWorkflow:
         
         # StateGraph 구축
         self.workflow = self._build_graph()
-        self.app = self.workflow.compile(checkpointer=MemorySaver())
+        self.app = self.workflow.compile()
     
     def _build_graph(self):
         """StateGraph 조립"""
@@ -105,13 +104,13 @@ class CommandWatcherWorkflow:
         
         return graph
     
-    def invoke(self, user_query: str, thread_id: str = "default"):
+    def invoke(self, user_query: str, thread_id: str | None = None):
         """워크플로우 실행"""
         initial_state = create_initial_state(user_query)
         
-        config = {"configurable": {"thread_id": thread_id}}
-        
-        result = self.app.invoke(initial_state, config)
+        # Compatibility argument is intentionally ignored. A one-shot query has
+        # no shared or caller-selected checkpoint.
+        result = self.app.invoke(initial_state)
         return result
 
 
