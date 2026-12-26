@@ -18,13 +18,17 @@ from sqlalchemy import create_engine, text
 from src.config import DB_HOST, DB_NAME, DB_PORT, DB_URL, DB_USER
 
 
+def probe(engine):
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT 1")).scalar()
+
+
 def main() -> int:
     print(f"db smoke: {DB_HOST}:{DB_PORT}/{DB_NAME} user={DB_USER}")
 
     try:
         engine = create_engine(DB_URL, pool_pre_ping=True)
-        with engine.connect() as conn:
-            value = conn.execute(text("SELECT 1")).scalar()
+        value = probe(engine)
     except Exception as exc:
         print(f"FAIL db connection: {exc}")
         return 1
