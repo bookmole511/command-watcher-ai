@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Any, Protocol
@@ -52,7 +53,14 @@ ERRORS={
 
 def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnalysisExecutor|None=None, *, investigation_index=None,
                inference_client=None):
-    app=FastAPI(title="Command Watcher AI", docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(app):
+        # F01: DB -> vector -> detection -> API -> optional, at real startup.
+        from src.ops.observability import run_startup_sequence
+        await run_startup_sequence(app)
+        yield
+    app=FastAPI(title="Command Watcher AI", docs_url=None, redoc_url=None, openapi_url=None,
+                lifespan=lifespan)
     app.state.access_store=access_store
     app.state.access_lock=Lock()
     app.state.login_limiter=LoginLimiter()
@@ -165,6 +173,8 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
     install_search(app, investigation_index)
     app.include_router(create_access_router())
     app.include_router(create_investigation_router())
+    from src.api.ops_router import create_ops_router
+    app.include_router(create_ops_router())
     app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
     return app
 
