@@ -72,7 +72,7 @@ D01 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d01_a
 │   ├── graph/                # LangGraph 워크플로우
 │   ├── tools/                # MySQL, Chroma, 이상 탐지 도구
 │   ├── config.py             # 환경변수 로딩 및 설정
-│   └── llm.py                # Ollama LLM 생성 헬퍼
+│   └── llm.py                # 내부 llama-server HTTPX 클라이언트
 ├── templates/index.html      # 웹 UI
 ├── data/                     # CSV 입력 데이터, git ignore 대상
 ├── chroma_db/                # Chroma 영속 저장소, git ignore 대상
@@ -86,13 +86,12 @@ D01 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d01_a
 
 - Python 3.10 이상 권장
 - MySQL 또는 MariaDB
-- Ollama
-- Ollama 모델: 기본값 `qwen2.5:3b`
+- 선택 기능인 설명에는 내부 llama-server와 승인 GGUF 한 개가 필요합니다.
 
 현재 저장소에는 `requirements.txt`가 없으므로, 새 환경에서는 아래 패키지가 필요합니다.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install fastapi uvicorn httpx argon2-cffi pandas sqlalchemy pymysql scikit-learn chromadb langchain langchain-core langchain-community langchain-ollama langchain-chroma langchain-huggingface langgraph sentence-transformers
+.\.venv\Scripts\python.exe -m pip install fastapi uvicorn httpx argon2-cffi pandas sqlalchemy pymysql scikit-learn chromadb langchain langchain-core langchain-community langchain-chroma langchain-huggingface langgraph sentence-transformers
 ```
 
 ## 빠른 시작
@@ -108,17 +107,13 @@ python -m pip install --upgrade pip
 필요 패키지를 설치합니다.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install fastapi uvicorn httpx argon2-cffi pandas sqlalchemy pymysql scikit-learn chromadb langchain langchain-core langchain-community langchain-ollama langchain-chroma langchain-huggingface langgraph sentence-transformers
+.\.venv\Scripts\python.exe -m pip install fastapi uvicorn httpx argon2-cffi pandas sqlalchemy pymysql scikit-learn chromadb langchain langchain-core langchain-community langchain-chroma langchain-huggingface langgraph sentence-transformers
 ```
 
-### 2. Ollama 모델 준비
+### 2. 선택 기능인 내부 추론 준비
 
-```powershell
-ollama pull qwen2.5:3b
-ollama serve
-```
-
-기본 API 서버 코드는 로컬 Ollama(`http://127.0.0.1:11434`)를 사용합니다.
+[CPU 서버 운영 및 순차 평가](ops/llama-server/README.md)를 따릅니다.
+추론 서버 없이도 SQL 조회와 사건 조사를 사용할 수 있습니다.
 
 ### 3. 환경변수 설정
 
@@ -131,7 +126,7 @@ Copy-Item .env.example .env
 주요 설정:
 
 ```env
-LLM_MODEL=qwen2.5:3b
+WATCHER_LLM_MODEL_ID=approved-cpu
 DB_HOST=localhost
 DB_PORT=3306
 DB_USER=cmd_admin
@@ -294,11 +289,9 @@ DB 연결 확인:
 - `build_vector_db.py`를 다시 실행
 - `.env`의 `CHROMA_PERSIST_DIR`, `CHROMA_COLLECTION_NAME` 확인
 
-### Ollama 응답 실패
+### 설명 생성 실패
 
-- `ollama serve`가 실행 중인지 확인
-- `ollama list`로 `qwen2.5:3b` 모델 존재 여부 확인
-- 다른 모델을 쓰려면 `.env`의 `LLM_MODEL` 수정
+`/health/live`와 `/health/llm`을 따로 확인하고 승인 모델 별칭과 설정을 대조합니다.
 
 ## 보안 주의
 

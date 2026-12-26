@@ -39,32 +39,12 @@ def _env_int(name: str, default: int) -> int:
     return int(value)
 
 
-def _env_float(name: str, default: float) -> float:
-    value = os.getenv(name)
-    if value is None or value.strip() == "":
-        return default
-    return float(value)
-
-
 def _env_bool(name: str, default: bool) -> bool:
     value = os.getenv(name)
     if value is None or value.strip() == "":
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
-
-def _default_llm_threads() -> int:
-    cpu_count = os.cpu_count() or 4
-    return max(1, min(cpu_count, 4))
-
-
-# ==================== LLM settings ====================
-# CPU-only default: smaller than 8B-class models and easier to run without GPU.
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5:3b")
-LLM_TEMPERATURE = _env_float("LLM_TEMPERATURE", 0.3)
-LLM_NUM_CTX = _env_int("LLM_NUM_CTX", 4096)
-LLM_NUM_THREAD = _env_int("LLM_NUM_THREAD", _default_llm_threads())
-LLM_NUM_PREDICT = _env_int("LLM_NUM_PREDICT", 512)
 
 # ==================== Database settings ====================
 DB_USER = os.getenv("DB_USER", "cmd_admin")

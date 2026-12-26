@@ -6,7 +6,6 @@ Structured Output + Tool Calling 없이 Pure LLM 판단
 """
 
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_ollama import ChatOllama
 from langchain_core.output_parsers import PydanticOutputParser
 from src.utils import AgentIntent
 from src.prompts import PROMPTS   # 아직 prompts.py가 완성되지 않았으므로 아래에서 임시 정의
@@ -32,7 +31,7 @@ User query:
 """
 
 class RouterAgent:
-    def __init__(self, llm: Optional[ChatOllama], chain: Optional[Any] = None):
+    def __init__(self, llm: Optional[Any], chain: Optional[Any] = None):
         self.llm = llm
         
         # Structured Output 설정
@@ -67,8 +66,8 @@ class RouterAgent:
             
             print(f"Router intent: {result.intent} (reason: {result.reasoning[:80]}...)")
             
-        except Exception as e:
-            state["error"] = f"Router 오류: {str(e)}"
+        except Exception:
+            state["error"] = "Router unavailable"
             state["intent"] = "general"
             state["selected_agent"] = "general_agent"
         
@@ -78,14 +77,14 @@ class RouterAgent:
 # 테스트용 (직접 실행 가능)
 if __name__ == "__main__":
     import sys
-    from src.llm import create_chat_ollama
+    from src.llm import router_model
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     
-    llm = create_chat_ollama(num_predict=256)
+    llm = router_model()
     router = RouterAgent(llm)
     
     test_queries = [
