@@ -184,7 +184,7 @@ class Explanations(TestCase):
 
     def test_revoke_during_inference(self):
         key = self.queue()
-        async def revoke(prompt):
+        async def revoke(prompt, **kwargs):
             self.store.revoke_grant(self.grant)
             return {"status": "complete", "text": json.dumps(self.facts)}
         self.model.generate.side_effect = revoke

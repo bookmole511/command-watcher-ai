@@ -38,7 +38,7 @@ class ScopedAnalysisExecutor:
 
 
 def clarification():
-    return {"intent": "query", "analysis_status": "empty",
+    return {"intent": "query", "analysis_status": "clarification_needed",
             "structured_response": {"status": "clarification_needed", "needs_confirmation": True},
             "final_response": "조회 대상과 조건을 확인해 주세요."}
 

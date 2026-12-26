@@ -11,7 +11,7 @@ from src.access.grounding import Facts, verify
 from src.access.repository import event_predicate
 from src.access.schema import analyses, events, explanations, grants, index_deletions, users
 from src.api.access import AccessContext, AccessFailure, AccessStore, Grant, READ_ROLES, ROLES
-from src.llm import InferenceConfig, InternalLlamaClient
+from src.llm import InferenceConfig, InternalLlamaClient, Priority
 
 q = explanations.c
 RETRIES = ("retry_pending", "dead_letter")
@@ -178,7 +178,25 @@ class ExplainWorker:
             with self.store.engine.begin() as conn:
                 facts = self._facts(conn, job)
             code = "INFERENCE_UNAVAILABLE"
-            response = await asyncio.wait_for(self.client.generate(facts.prompt()), 50) if self.client else {}
+            # W15: alert-related explanations (rule hits / severity) use
+            # the alert priority on the shared single slot, including via
+            # the explanation API's inline worker path.
+            priority = (Priority.ALERT
+                        if facts.rule_hit_count or facts.severity
+                        else Priority.INTERACTIVE)
+            response = await asyncio.wait_for(
+                self.client.generate(facts.prompt(), priority=priority), 50) \
+                if self.client else {}
+            if response.get("status") in ("empty", "rejected"):
+                # W20: empty (or W16-rejected) model output gets the fixed
+                # table fallback immediately, not 503/retry_pending.
+                code = "STORAGE_ERROR"
+                return self._finish(job, dict(
+                    status="fallback", verified_text=None,
+                    report=facts.report(), last_error_code=None,
+                    rejection_reason=("EMPTY_OUTPUT"
+                                      if response["status"] == "empty"
+                                      else "OUTPUT_REJECTED")), facts)
             if response.get("status") != "complete":
                 return self._retry(job, code)
             text = verify(response.get("text"), facts)

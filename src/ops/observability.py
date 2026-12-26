@@ -40,24 +40,13 @@ def apply_offline_env() -> None:
 @dataclass(frozen=True)
 class ComponentStatus:
     name: str
-    status: str  # ready | not_ready | degraded | disabled
+    # ready | not_ready | degraded | disabled | skipped (W26: an earlier
+    # stage failed, so this check was not run at all)
+    status: str
     reason: str = ""
 
     def as_dict(self):
         return {"name": self.name, "status": self.status, "reason": self.reason}
-
-
-def _gate(statuses: dict[str, ComponentStatus]) -> dict[str, ComponentStatus]:
-    """Later dependent stages must not read ready behind a failed stage."""
-    chain = ["database", "vector", "detection", "api"]
-    blocker = None
-    for name in chain:
-        current = statuses[name]
-        if blocker and current.status == "ready":
-            statuses[name] = ComponentStatus(name, "not_ready", f"{blocker}_not_ready")
-        elif current.status == "not_ready" and blocker is None:
-            blocker = name
-    return statuses
 
 
 def _tables_present(engine, names) -> bool:
@@ -94,16 +83,60 @@ def probe_database(engine) -> ComponentStatus:
     return ComponentStatus("database", "ready")
 
 
+def _vector_directory_usable(vector_dir: Path) -> bool:
+    """W23: a non-empty directory is not a usable index.
+
+    Require Chroma's sqlite store to open read-only and to contain the
+    investigation collection. Read-only URI mode never creates files.
+    """
+    store = vector_dir / "chroma.sqlite3"
+    if not store.is_file() or store.stat().st_size == 0:
+        return False
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=2)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM collections WHERE name = ?",
+                ("investigation_events",)).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    return row is not None
+
+
 def probe_vector(index, *, vector_dir: Path = VECTOR_DIR,
                  embedding_dir: Path = EMBEDDING_MODEL_DIR,
                  require_embedding_model: bool = False) -> ComponentStatus:
-    if index is not None:
-        return ComponentStatus("vector", "ready")
     if require_embedding_model and not (embedding_dir.is_dir()
                                         and any(embedding_dir.iterdir())):
         return ComponentStatus("vector", "not_ready", "embedding_model_missing")
-    if vector_dir.is_dir() and any(vector_dir.iterdir()):
+    if index is not None:
+        # W23: an injected index must actually answer, not merely exist.
+        count = getattr(index, "count", None)
+        collection = getattr(index, "collection", None)
+        try:
+            if callable(count):
+                value = count()
+            elif collection is not None and callable(getattr(collection, "count", None)):
+                value = collection.count()
+            elif callable(getattr(index, "candidates", None)):
+                return ComponentStatus("vector", "ready")
+            else:
+                return ComponentStatus("vector", "not_ready",
+                                       "vector_index_unusable")
+        except Exception:
+            return ComponentStatus("vector", "not_ready",
+                                   "vector_index_unusable")
+        if not isinstance(value, int) or value < 0:
+            return ComponentStatus("vector", "not_ready",
+                                   "vector_index_unusable")
         return ComponentStatus("vector", "ready")
+    if vector_dir.is_dir() and _vector_directory_usable(vector_dir):
+        return ComponentStatus("vector", "ready")
+    if vector_dir.is_dir() and any(vector_dir.iterdir()):
+        return ComponentStatus("vector", "not_ready", "vector_index_unusable")
     return ComponentStatus("vector", "not_ready", "vector_index_missing")
 
 
@@ -129,6 +162,58 @@ def probe_api(*, templates: Path = TEMPLATES, static: Path = STATIC) -> Componen
     return ComponentStatus("api", "ready")
 
 
+def _probe_chain(app, engine) -> dict[str, ComponentStatus]:
+    """Probe database -> vector -> detection -> api in order (W26).
+
+    Once a stage is not_ready, later stages are not probed at all and
+    are reported as skipped with the blocking stage as the reason.
+    """
+    probes = (
+        ("database", lambda: probe_database(engine)),
+        ("vector", lambda: probe_vector(
+            getattr(app.state, "investigation_index", None))),
+        ("detection", lambda: probe_detection(engine)),
+        ("api", probe_api),
+    )
+    statuses: dict[str, ComponentStatus] = {}
+    blocker = None
+    for name, probe in probes:
+        if blocker is not None:
+            statuses[name] = ComponentStatus(
+                name, "skipped", f"{blocker}_not_ready")
+            continue
+        statuses[name] = probe()
+        if statuses[name].status == "not_ready":
+            blocker = name
+    return statuses
+
+
+def refresh_components(app, engine=None) -> dict[str, ComponentStatus]:
+    """W22: recompute component status at request time.
+
+    The synchronous chain is re-probed on every dashboard/metrics
+    request. The optional llama stage keeps its startup value because
+    probing it must take the single generation slot (W18) and must not
+    block an ops request behind a generation.
+    """
+    if engine is None:
+        store = getattr(app.state, "access_store", None)
+        engine = getattr(store, "engine", None) \
+            or getattr(app.state, "startup_engine", None)
+    statuses = _probe_chain(app, engine)
+    previous = getattr(app.state, "startup_components", None) or {}
+    if "optional" in previous:
+        statuses["optional"] = previous["optional"]
+    elif getattr(app.state, "inference", None) is None:
+        statuses["optional"] = ComponentStatus(
+            "optional", "disabled", "llm_disabled")
+    else:
+        statuses["optional"] = ComponentStatus(
+            "optional", "degraded", "llama_server_unavailable")
+    app.state.startup_components = statuses
+    return statuses
+
+
 async def run_startup_sequence(app) -> dict[str, ComponentStatus]:
     """Run DB -> vector -> detection -> API -> optional at app startup."""
     apply_offline_env()
@@ -141,17 +226,9 @@ async def run_startup_sequence(app) -> dict[str, ComponentStatus]:
             app.state.startup_engine = engine
         except Exception:
             engine = None
-    statuses: dict[str, ComponentStatus] = {}
-    order: list[str] = []
-    for name, probe in (
-        ("database", lambda: probe_database(engine)),
-        ("vector", lambda: probe_vector(getattr(app.state, "investigation_index", None))),
-        ("detection", lambda: probe_detection(engine)),
-        ("api", probe_api),
-    ):
-        order.append(name)
-        statuses[name] = probe()
-    order.append("optional")
+    statuses = _probe_chain(app, engine)
+    # Optional is independent: its failure degrades only itself, and it
+    # is still probed when an earlier chain stage failed.
     client = getattr(app.state, "inference", None)
     if client is None:
         statuses["optional"] = ComponentStatus("optional", "disabled", "llm_disabled")
@@ -163,8 +240,7 @@ async def run_startup_sequence(app) -> dict[str, ComponentStatus]:
         statuses["optional"] = (ComponentStatus("optional", "ready") if healthy
                                 else ComponentStatus("optional", "degraded",
                                                      "llama_server_unavailable"))
-    statuses = _gate(statuses)
-    app.state.startup_order = tuple(order)
+    app.state.startup_order = STARTUP_ORDER
     app.state.startup_components = statuses
     return statuses
 
@@ -218,8 +294,11 @@ def collect_metrics(engine, *, now: datetime | None = None,
             last_index = conn.scalar(select(func.max(
                 func.coalesce(index_runs.c.finished_at, index_runs.c.started_at))))
             snap.index_worker_heartbeat_age_seconds = _age(now, last_index)
+            # W24: enqueueing a job is not worker heartbeat; only rows a
+            # worker has claimed/processed (attempt_count > 0) count.
             snap.explain_worker_heartbeat_age_seconds = _age(
-                now, conn.scalar(select(func.max(explanations.c.updated_at))))
+                now, conn.scalar(select(func.max(explanations.c.updated_at))
+                                 .where(explanations.c.attempt_count > 0)))
             pending = explanations.c.status.in_(("queued", "retry_pending"))
             snap.pending_jobs = float(conn.scalar(
                 select(func.count()).where(pending)) or 0)

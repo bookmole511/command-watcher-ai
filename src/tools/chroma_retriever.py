@@ -2,12 +2,30 @@
 from datetime import timezone
 from hashlib import blake2b
 from math import isfinite, sqrt
+import os
 from pathlib import Path
 import re
+from threading import Lock
 from typing import Protocol
 
 COLLECTION = "investigation_events"
 DIRECTORY = Path(__file__).resolve().parents[2] / "data" / "investigation_index"
+# W11: candidates below this cosine similarity are not results at all.
+# Operators tune it in the project-local .env; invalid values fail closed.
+MIN_SIMILARITY_ENV = "WATCHER_INDEX_MIN_SIMILARITY"
+DEFAULT_MIN_SIMILARITY = 0.05
+
+
+def configured_min_similarity(value=None):
+    if value is None:
+        raw = os.getenv(MIN_SIMILARITY_ENV)
+        if raw is None or not raw.strip():
+            return DEFAULT_MIN_SIMILARITY
+        value = float(raw)
+    value = float(value)
+    if not isfinite(value) or not -1.0 <= value <= 1.0:
+        raise ValueError("Invalid minimum similarity")
+    return value
 # Only approved executable names. Arguments, raw text and paths never enter Chroma.
 CONCEPTS = {
     "삭제 제거 delete remove": "rm rmdir unlink shred",
@@ -54,45 +72,123 @@ def document(row):
 
 
 class InvestigationIndex:
-    def __init__(self, client, embedder: Embedder, *, create=False):
+    """Chroma adapter that notices external index-worker writes (W12/W13).
+
+    When opened from a local directory, each search first compares a
+    cheap fingerprint (relative path, size, mtime) of the index files.
+    If the CLI index-worker rewrote the index, or the collection was
+    deleted/recreated externally, the client and collection are reopened
+    before querying instead of serving a stale handle (or 503) until the
+    API restarts. Injected clients without a directory keep the original
+    single-handle behaviour, except that a failed query still retries
+    once after reopening the collection by name.
+    """
+
+    def __init__(self, client, embedder: Embedder, *, create=False,
+                 directory=None, client_factory=None, min_similarity=None):
         self.client, self.embedder = client, embedder
+        self.directory = Path(directory) if directory is not None else None
+        self._client_factory = client_factory
+        self.min_similarity = configured_min_similarity(min_similarity)
+        self._lock = Lock()
         if create:
             self.collection = self._create()
         else:
             self.collection = client.get_collection(name=COLLECTION, embedding_function=None)
+        self._fingerprint = self._directory_fingerprint()
 
     def _create(self):
         return self.client.get_or_create_collection(name=COLLECTION, embedding_function=None,
                                                     metadata={"hnsw:space": "cosine"})
 
+    def _directory_fingerprint(self):
+        if self.directory is None or not self.directory.is_dir():
+            return None
+        entries = []
+        for path in sorted(self.directory.rglob("*")):
+            try:
+                if path.is_file():
+                    stat = path.stat()
+                    entries.append((path.relative_to(self.directory).as_posix(),
+                                    stat.st_size, stat.st_mtime_ns))
+            except OSError:
+                entries.append((path.relative_to(self.directory).as_posix(),
+                                -1, -1))
+        return tuple(entries)
+
+    def _reopen(self):
+        """Reopen client (when local) and collection; recreate if deleted."""
+        if self._client_factory is not None:
+            self.client = self._client_factory()
+        try:
+            self.collection = self.client.get_collection(
+                name=COLLECTION, embedding_function=None)
+        except Exception:
+            # W13: externally deleted collection. Recreate it empty so the
+            # next index-worker run repopulates it (its count()==0 check
+            # resets the member ledger); search meanwhile returns empty
+            # rather than a stale-handle 503.
+            self.collection = self._create()
+        self._fingerprint = self._directory_fingerprint()
+
+    def _refresh_if_changed(self):
+        if self.directory is None:
+            return
+        current = self._directory_fingerprint()
+        if current != self._fingerprint:
+            self._reopen()
+
     def rebuild(self):
-        self.client.delete_collection(name=COLLECTION)
-        self.collection = self._create()
+        with self._lock:
+            self.client.delete_collection(name=COLLECTION)
+            self.collection = self._create()
+            self._fingerprint = self._directory_fingerprint()
 
     def upsert(self, rows):
         docs, metadata = zip(*(document(row) for row in rows))
         ids = [document_id(r.scope_id, r.event_id) for r in rows]
-        self.collection.upsert(ids=ids,
-                               documents=list(docs), metadatas=list(metadata),
-                               embeddings=[self.embedder.embed_query(doc) for doc in docs])
-
-        if set(self.collection.get(ids=ids, include=[])["ids"]) != set(ids):
-            raise RuntimeError("Incomplete index write")
+        with self._lock:
+            self.collection.upsert(ids=ids,
+                                   documents=list(docs), metadatas=list(metadata),
+                                   embeddings=[self.embedder.embed_query(doc) for doc in docs])
+            if set(self.collection.get(ids=ids, include=[])["ids"]) != set(ids):
+                raise RuntimeError("Incomplete index write")
+            self._fingerprint = self._directory_fingerprint()
 
     def remove(self, keys):
         ids = [document_id(*key) for key in keys]
-        self.collection.delete(ids=ids)
-        if self.collection.get(ids=ids, include=[])["ids"]:
-            raise RuntimeError("Incomplete index deletion")
+        with self._lock:
+            self.collection.delete(ids=ids)
+            if self.collection.get(ids=ids, include=[])["ids"]:
+                raise RuntimeError("Incomplete index deletion")
+            self._fingerprint = self._directory_fingerprint()
+
+    def count(self):
+        with self._lock:
+            self._refresh_if_changed()
+            return self.collection.count()
 
     def candidates(self, query, scopes, start, end, limit):
         terms = [{"scope_id": {"$in": sorted(scopes)}}]
         for value, op in ((start, "$gte"), (end, "$lt")):
             if value is not None:
                 terms.append({"occurred_at_ts": {op: value.timestamp()}})
-        result = self.collection.query(query_embeddings=[self.embedder.embed_query(query)],
-            n_results=limit * 4, where=terms[0] if len(terms) == 1 else {"$and": terms},
-            include=["metadatas", "distances"])
+        embedding = self.embedder.embed_query(query)
+        where = terms[0] if len(terms) == 1 else {"$and": terms}
+        with self._lock:
+            self._refresh_if_changed()
+            try:
+                result = self.collection.query(
+                    query_embeddings=[embedding], n_results=limit * 4,
+                    where=where, include=["metadatas", "distances"])
+            except Exception:
+                # Stale handle after an external delete/recreate: reopen
+                # once and retry; a second failure propagates as 503.
+                self._reopen()
+                result = self.collection.query(
+                    query_embeddings=[embedding], n_results=limit * 4,
+                    where=where, include=["metadatas", "distances"])
+            self._fingerprint = self._directory_fingerprint()
         if not isinstance(result, dict) or result.get("error"):
             raise ValueError("Invalid search response")
         hits = {}
@@ -101,16 +197,26 @@ class InvestigationIndex:
             pair = (meta["scope_id"], meta["event_id"])
             if document_id(*pair) != key or not isfinite(distance):
                 raise ValueError("Invalid candidate")
-            if pair[0] in scopes:
-                hits[pair] = 1.0 - float(distance)
+            similarity = 1.0 - float(distance)
+            # W11: below-threshold hits are no result, not a weak result.
+            if pair[0] in scopes and similarity >= self.min_similarity:
+                hits[pair] = similarity
         return hits
 
 
-def open_index(*, create=False):
+def open_index(*, create=False, directory=None):
     import chromadb
     from chromadb.config import Settings
-    client = chromadb.PersistentClient(path=str(DIRECTORY), settings=Settings(anonymized_telemetry=False))
-    return InvestigationIndex(client, LocalEmbedder(), create=create)
+    directory = Path(directory) if directory is not None else DIRECTORY
+
+    def client_factory():
+        return chromadb.PersistentClient(
+            path=str(directory),
+            settings=Settings(anonymized_telemetry=False))
+
+    return InvestigationIndex(client_factory(), LocalEmbedder(), create=create,
+                              directory=directory,
+                              client_factory=client_factory)
 
 
 def chroma_retriever(*args, **kwargs):

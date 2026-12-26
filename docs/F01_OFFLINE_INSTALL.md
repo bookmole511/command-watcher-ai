@@ -35,8 +35,9 @@ Content-Security-Policy를 그대로 따른다.
   "optional_components": {
     "shared_llama_server": {"single_server": true, "gguf_recorded": true}
   },
-  "licenses": [{"name": "python-dependencies", "license": "see bundled license notices"}],
-  "model_terms": [{"name": "approved-gguf", "terms": "see model terms in bundle"}],
+  "licenses": [{"name": "fastapi", "version": "0.168.4", "license": "MIT"}],
+  "model_terms": [{"name": "approved-gguf", "license": "Apache-2.0",
+                   "terms": "폐쇄망 내부에서만 사용한다."}],
   "files": [
     {"path": "wheels/fastapi-0.168.4-py3-none-any.whl", "size": 123,
      "sha256": "<hex>", "kind": "wheel"},
@@ -47,7 +48,9 @@ Content-Security-Policy를 그대로 따른다.
 ```
 
 대장에는 릴리스 버전, 커밋, 대상 OS/CPU 아키텍처/Python 버전, 파일별
-상대 경로·크기·SHA-256, 라이선스 고지, 모델 사용 조건이 기록된다.
+상대 경로·크기·SHA-256, 라이선스 고지, 모델 사용 조건이 기록된다. 라이선스는 고정된
+의존성별 실제 SPDX 식별자를 기록하고, 모델을 포함하면 `--model-term NAME|LICENSE|TERMS`로
+실제 모델 조건을 명시해야 한다. "see bundled license notices" 같은 일반 문구는 빌드·검증에서 거부한다.
 
 ## 묶음 만들기 (외부망)
 
@@ -91,8 +94,9 @@ python3 install_offline_bundle.py ./bundle --verify-only
 
 ## 기동 절차
 
-운영 앱이 시작될 때 lifespan에서 다음 순서로 확인한다. 대시보드나 지표를
-요청할 때만 실행되는 것이 아니다.
+운영 앱이 시작될 때 lifespan에서 다음 순서로 확인한다. 대시보드·지표 요청 시에도
+동기 확인 단계(database~api)는 요청 시점에 다시 계산한다. optional 단계는 단일 생성
+슬롯을 차지하므로 기동 시 값을 유지한다.
 
 1. **database**: 인증 DB와 Detector 공통 MariaDB 연결, 필요한 테이블 확인
 2. **vector**: 조사 색인(벡터) 준비 여부. 임베딩 모델이 필요한 구성에서
@@ -101,7 +105,10 @@ python3 install_offline_bundle.py ./bundle --verify-only
 4. **api**: 템플릿·정적 자산 존재 여부
 5. **optional**: 공유 llama-server 상태
 
-앞 단계가 준비되지 않으면 이후 의존 단계를 준비 완료로 표시하지 않는다.
+앞 단계가 준비되지 않으면 이후 단계 확인은 실행하지 않고 `skipped`로 표시한다.
+벡터 준비 상태는 디렉터리가 비어 있지 않은지만 보지 않고, Chroma 저장소를 읽기 전용으로
+열어 조사 컬렉션이 실제로 있는지 확인한다. explain-worker heartbeat는 작업 등록이 아니라
+워커가 처리한 작업(attempt_count>0)의 갱신 시각 기준이다.
 기동 중 자동 마이그레이션이나 데이터 삭제는 하지 않는다. llama-server가
 꺼져 있으면 선택 기능만 `degraded`로 표시되고 SQL 조회·경보·감사·조사
 검색은 계속 동작한다. 비활성화한 기능은 `disabled`로 구분한다. 오프라인

@@ -321,8 +321,11 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertIn("default-src 'self'", home.headers.get("content-security-policy", ""))
         # Query safety from D01 remains: authenticated /query has no unscoped fallback.
         query = self.client.post("/query", headers=self.headers(token), json={"query": "show all"})
-        self.assertEqual(query.status_code, 503)
-        self.assertEqual(query.json()["error_code"], "WORKFLOW_UNAVAILABLE")
+        # W3/W7: clarification response, no unscoped fallback data.
+        self.assertEqual(query.status_code, 200)
+        self.assertFalse(query.json()["success"])
+        self.assertEqual(query.json()["status"], "clarification_needed")
+        self.assertIsNone(query.json()["tool_results"])
 
     def test_filters_pagination_and_watcher_tables_are_not_detector_owned(self):
         token = self.headers(self.login("bob"))

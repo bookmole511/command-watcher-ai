@@ -133,8 +133,12 @@ class D01AccessTests(unittest.TestCase):
     def test_legacy_query_has_no_unscoped_fallback(self):
         h=self.headers(self.login())
         r=self.client.post("/query",headers=h,json={"query":"show all users","thread_id":"default"})
-        self.assertEqual(r.status_code,503)
-        self.assertEqual(r.json()["error_code"],"WORKFLOW_UNAVAILABLE")
+        # W3/W7: unsupported ASCII input is clarification, not 503, and
+        # still has no unscoped fallback data.
+        self.assertEqual(r.status_code,200)
+        self.assertFalse(r.json()["success"])
+        self.assertEqual(r.json()["status"],"clarification_needed")
+        self.assertIsNone(r.json()["tool_results"])
 
     def test_permission_change_mid_query_discards_result(self):
         token=self.login()

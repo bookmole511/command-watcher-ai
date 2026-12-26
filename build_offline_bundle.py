@@ -13,12 +13,70 @@ shared llama-server; this repository does not load it.
 from __future__ import annotations
 
 import argparse
+from importlib import metadata
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 from src.ops.offline_bundle import BundleError, build_bundle
+
+
+# Actual SPDX license expressions for the pinned D01 dependencies,
+# verified against the installed package metadata. Used when the build
+# environment has not installed a pinned package yet.
+KNOWN_LICENSES = {
+    "fastapi": "MIT",
+    "uvicorn": "BSD-3-Clause",
+    "sqlalchemy": "MIT",
+    "pymysql": "MIT",
+    "argon2-cffi": "MIT",
+    "httpx": "BSD-3-Clause",
+    "prometheus-client": "Apache-2.0 AND BSD-2-Clause",
+    "prometheus_client": "Apache-2.0 AND BSD-2-Clause",
+    "chromadb": "Apache-2.0",
+    "pydantic": "MIT",
+}
+
+
+def _pinned_licenses(requirements: str, overrides: list[str]):
+    """Actual per-package license notices for the pinned requirements."""
+    entries = []
+    for line in Path(requirements).read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        match = re.match(r"([A-Za-z0-9_.-]+)\s*==\s*([^;\s]+)", line)
+        if not match:
+            continue
+        name, version = match.groups()
+        expression = None
+        try:
+            expression = metadata.metadata(name).get("License-Expression")
+        except metadata.PackageNotFoundError:
+            expression = None
+        expression = expression or KNOWN_LICENSES.get(name.lower())
+        if not expression:
+            raise BundleError(f"license_unknown:{name}")
+        entries.append({"name": name, "version": version,
+                        "license": expression})
+    for override in overrides:
+        name, sep, expression = override.partition("=")
+        if not sep or not name.strip() or not expression.strip():
+            raise BundleError("license_override_invalid")
+        entries.append({"name": name.strip(), "license": expression.strip()})
+    return entries
+
+
+def _model_terms(values: list[str]):
+    """Parse repeatable --model-term NAME|LICENSE|TERMS entries."""
+    entries = []
+    for value in values:
+        parts = [part.strip() for part in value.split("|", 2)]
+        if len(parts) != 3 or not all(parts):
+            raise BundleError("model_term_invalid")
+        entries.append({"name": parts[0], "license": parts[1],
+                        "terms": parts[2]})
+    return entries
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,6 +92,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gguf-model")
     parser.add_argument("--static-dir")
     parser.add_argument("--license-file", action="append", default=[])
+    parser.add_argument("--license", action="append", default=[],
+                        help="extra NAME=SPDX-EXPRESSION license notice")
+    parser.add_argument("--model-term", action="append", default=[],
+                        help="NAME|LICENSE|TERMS for each bundled model; "
+                             "required with --gguf-model/--embedding-model-dir")
     args = parser.parse_args(argv)
 
     output = Path(args.output)
@@ -51,10 +114,8 @@ def main(argv: list[str] | None = None) -> int:
             wheel_dir=wheel_dir, embedding_model_dir=args.embedding_model_dir,
             gguf_model=args.gguf_model, static_dir=args.static_dir,
             license_files=args.license_file,
-            licenses=[{"name": "python-dependencies",
-                       "license": "see bundled license notices"}],
-            model_terms=[{"name": "approved-gguf",
-                          "terms": "see model terms in bundle"}],
+            licenses=_pinned_licenses(args.requirements, args.license),
+            model_terms=_model_terms(args.model_term),
         )
     except (BundleError, subprocess.CalledProcessError) as exc:
         print(f"bundle build failed: {exc}", file=sys.stderr)

@@ -1,0 +1,398 @@
+"""Deferred-cleanup regression tests W1-W26 (synthetic data only).
+
+W4/W14/W17/W21 are deferred by design; W4 behaviour is pinned here and
+the others are documented in docs/ and ops/llama-server/README.md.
+"""
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase, TestCase
+import types
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+from sqlalchemy import insert, select, update
+
+from src.access import session_summary
+from src.access.grounding import Facts
+from src.access.schema import audit, collector_rows, events, explanations
+from src.agents.query_planner import choose_query_plan
+from src.llm import InferenceConfig, InternalLlamaClient, Priority, validate_generation_text
+from src.ops.offline_bundle import BundleError, build_bundle, verify_bundle
+from src.ops.observability import collect_metrics, probe_vector
+from src.tools.chroma_retriever import (
+    COLLECTION, InvestigationIndex, LocalEmbedder, configured_min_similarity,
+    open_index)
+from tests import test_d03_query_execution as d03
+from tests import test_d04_session_summary as d04
+from tests import test_d05_reports as d05
+from tests import test_e03_explanations as e03
+from tests import test_f01_offline_observability as f01
+
+NOW = datetime(2026, 3, 2, 12, tzinfo=timezone.utc)
+
+
+class PlannerAndCompatTests(TestCase):
+    def setUp(self):
+        d03.ExecutionTests.setUp(self)
+        self.ask = types.MethodType(d03.ExecutionTests.ask, self)
+
+    def test_w1_bare_yesterday_like_yesterday_logs(self):
+        bare = choose_query_plan("어제", now=NOW)
+        logs = choose_query_plan("어제 로그", now=NOW)
+        self.assertEqual((bare.operation, bare.start, bare.end),
+                         (logs.operation, logs.start, logs.end))
+
+    def test_w3_w7_ascii_unsupported_is_clarification_not_503(self):
+        for query in ("hello there", "어제 오늘 로그"):
+            with self.subTest(query=query):
+                response = self.client.post("/query", json={"query": query})
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertFalse(body["success"])
+                self.assertEqual(body["status"], "clarification_needed")
+                self.assertEqual(body["structured_response"]["status"],
+                                 "clarification_needed")
+                self.assertTrue(body["structured_response"]["needs_confirmation"])
+
+    def test_w2_out_of_scope_actor_audited_response_unchanged(self):
+        def denied_count():
+            with self.engine.connect() as conn:
+                return len([r for r in conn.scalars(select(audit.c.reason))
+                            if r == "actor_out_of_scope"])
+
+        before = denied_count()
+        hidden = self.ask("host:h2 dev1 로그")  # dev1 exists, only on h1
+        self.assertEqual(hidden["items"], [])
+        self.assertEqual(denied_count(), before + 1)
+        missing = self.ask("host:h2 user99 로그")  # does not exist anywhere
+        self.assertEqual(missing["items"], [])
+        self.assertEqual(missing["status"], hidden["status"])
+        self.assertEqual(denied_count(), before + 1)
+
+    def test_w4_actor_case_sensitive_by_design(self):
+        self.assertEqual(self.ask("user:DEV1 로그")["items"], [])
+        self.assertTrue(self.ask("user:dev1 로그")["items"])
+
+
+class SessionPaginationTests(TestCase):
+    def setUp(self):
+        d04.SessionTests.setUp(self)
+        self.get = types.MethodType(d04.SessionTests.get, self)
+
+    def test_w5_timeline_cursor_pages_without_overlap(self):
+        with patch.object(session_summary, "TIMELINE_LIMIT", 3):
+            seen, cursor = [], None
+            for _ in range(10):
+                extra = {"cursor": cursor} if cursor else {}
+                body = self.get(d04.TIME, **extra).json()
+                seen.extend(e["event_id"] for g in body["timelines"]
+                            for e in g["events"])
+                cursor = body["next_cursor"]
+                if not body["truncated"]:
+                    break
+            self.assertIsNone(cursor)
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertNotIn("foreign", seen)
+        self.assertNotIn("hidden", seen)
+
+    def test_w5_evidence_cursor_and_w6_host_grouping(self):
+        with patch.object(session_summary, "EVIDENCE_LIMIT", 2):
+            first = self.get(d04.CHANGE).json()
+            self.assertIsNotNone(first["evidence_next_cursor"])
+            second = self.get(
+                d04.CHANGE, cursor=first["evidence_next_cursor"]).json()
+            def evidence(body):
+                return {e["event_id"] for u in body["users"]
+                        for period in ("baseline", "evaluation")
+                        for e in u[period]["evidence"]}
+            self.assertFalse(evidence(first) & evidence(second))
+            # Metrics stay full-window on every page.
+            counts = lambda body: {u["actor_id"]: u["evaluation"]["commands"]
+                                   for u in body["users"]}
+            self.assertEqual(counts(first), counts(second))
+        # W6 default: (scope, actor) grouping, no host_id reported.
+        default = self.get(d04.CHANGE).json()["users"]
+        self.assertTrue(all("host_id" not in u for u in default))
+        # W6 host_id specified: only that host, reported per user.
+        hosted = self.get(d04.CHANGE, host_id="other").json()["users"]
+        self.assertTrue(hosted)
+        self.assertTrue(all(u["host_id"] == "other" for u in hosted))
+        self.assertEqual({u["actor_id"] for u in hosted}, {"x"})
+
+    def test_w5_invalid_cursor_is_422(self):
+        self.assertEqual(self.get(d04.TIME, cursor="not-a-cursor").status_code, 422)
+        self.assertEqual(self.get(d04.CHANGE, cursor="not-a-cursor").status_code, 422)
+
+
+class ReportGapTests(TestCase):
+    def setUp(self):
+        d05.Reports.setUp(self)
+        self.report = types.MethodType(d05.Reports.report, self)
+
+    def test_w9_late_delivery_is_not_a_gap(self):
+        with self.engine.begin() as conn:
+            conn.execute(update(collector_rows).values(
+                received_at=datetime(2026, 3, 10)))
+        body = self.report().json()
+        self.assertEqual((body["status"], body["score"]), ("complete", 75))
+        self.assertEqual(self.report("추천").json()["status"], "complete")
+
+    def test_w9_hole_after_window_is_not_window_gap(self):
+        with self.engine.begin() as conn:
+            conn.execute(insert(collector_rows).values(
+                scope_id="a", collector_id="c", chunk_id="later", line_no=1,
+                event_id="unrelated", received_at=datetime(2026, 3, 10),
+                sequence_no=6, outcome="quarantine", source_kind="fluent",
+                alert_only=False))
+        self.assertEqual(self.report().json()["status"], "complete")
+
+    def test_w8_recommendation_gap_is_unavailable(self):
+        with self.engine.begin() as conn:
+            conn.execute(update(collector_rows)
+                         .where(collector_rows.c.line_no == 4)
+                         .values(sequence_no=6))
+        response = self.report("추천")
+        self.assertEqual(response.status_code, 503, response.text)
+        body = response.json()
+        self.assertEqual(body["status"], "unavailable")
+        self.assertEqual(body["recommendation"]["incomplete_sources"],
+                         ["collection_gap"])
+        self.assertEqual(body["recommendation"]["data_quality"], "collection_gap")
+
+    def test_w10_quarantined_excluded_from_audit_totals(self):
+        with self.engine.begin() as conn:
+            conn.execute(update(events).where(events.c.event_id == "fourth")
+                         .values(ingest_status="quarantined"))
+        body = self.report().json()
+        self.assertEqual(body["compliance"]["total_events"], 3)
+        self.assertEqual(body["compliance"]["quarantined_events"], 1)
+        self.assertEqual(body["compliance"]["matched_events"], 1)
+        stats = self.report("추천").json()["recommendation"]["summary_stats"]
+        self.assertEqual((stats["total_events"], stats["quarantined_events"]), (3, 1))
+
+
+class IndexTests(TestCase):
+    def test_w11_similarity_threshold_configurable(self):
+        collection = Mock()
+        collection.query.return_value = {
+            "ids": [["log_1_a_e1", "log_1_a_e2"]],
+            "metadatas": [[{"scope_id": "a", "event_id": "e1"},
+                           {"scope_id": "a", "event_id": "e2"}]],
+            "distances": [[0.99, 0.1]],
+        }
+        client = Mock()
+        client.get_collection.return_value = collection
+        index = InvestigationIndex(client, LocalEmbedder())
+        hits = index.candidates("패키지 설치", {"a"}, None, None, 6)
+        self.assertEqual(set(hits), {("a", "e2")})
+        strict = InvestigationIndex(client, LocalEmbedder(), min_similarity=0.95)
+        self.assertEqual(strict.candidates("패키지 설치", {"a"}, None, None, 6), {})
+        with patch.dict("os.environ", {"WATCHER_INDEX_MIN_SIMILARITY": "0.5"}):
+            self.assertEqual(configured_min_similarity(), 0.5)
+        with patch.dict("os.environ", {"WATCHER_INDEX_MIN_SIMILARITY": "9"}):
+            with self.assertRaises(ValueError):
+                configured_min_similarity()
+
+    def test_w12_w13_external_rewrite_and_delete_reopen(self):
+        import chromadb
+        from chromadb.config import Settings
+        from src.tools.chroma_retriever import document, document_id
+        stamp = datetime(2026, 3, 1)
+        def row(event_id, command):
+            return SimpleNamespace(scope_id="a", event_id=event_id, host_id="h",
+                                   actor_id="x", occurred_at=stamp,
+                                   command_redacted=command)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "index"
+            index = open_index(create=True, directory=directory)
+            index.upsert([row("e1", "pip")])
+            self.assertIn(("a", "e1"),
+                          index.candidates("패키지 설치", {"a"}, None, None, 6))
+            # External index-worker style rewrite: delete + recreate.
+            external = chromadb.PersistentClient(
+                path=str(directory),
+                settings=Settings(anonymized_telemetry=False))
+            external.delete_collection(name=COLLECTION)
+            collection = external.get_or_create_collection(
+                name=COLLECTION, embedding_function=None,
+                metadata={"hnsw:space": "cosine"})
+            doc, meta = document(row("e2", "rm"))
+            collection.upsert(ids=[document_id("a", "e2")], documents=[doc],
+                              metadatas=[meta],
+                              embeddings=[LocalEmbedder().embed_query(doc)])
+            hits = index.candidates("삭제", {"a"}, None, None, 6)
+            self.assertEqual(set(hits), {("a", "e2")})
+            # External deletion only: reopen recovers instead of 503.
+            external.delete_collection(name=COLLECTION)
+            self.assertEqual(index.candidates("삭제", {"a"}, None, None, 6), {})
+
+
+def _answer(content):
+    return httpx.Response(200, json={"model": "approved", "choices": [
+        {"message": {"content": content}}]})
+
+
+class InferenceTests(IsolatedAsyncioTestCase):
+    def stub(self, handler):
+        return InternalLlamaClient(InferenceConfig("approved"),
+                                   transport=httpx.MockTransport(handler))
+
+    async def test_w16_korean_and_url_validation_in_generate(self):
+        self.assertEqual(validate_generation_text("조회 결과는 네 건입니다."), "complete")
+        self.assertEqual(validate_generation_text(
+            '{"success_rate": 66.7, "text": "성공률은 66.7%입니다."}'), "complete")
+        for content, expected in [
+                ("The result is four.", "rejected"),
+                ("자세한 내용은 https://example.com/x 를 보세요", "rejected"),
+                ("example.com 을 보세요", "rejected"),
+                ("", "empty"), ("   ", "empty")]:
+            result = await self.stub(lambda _r, c=content: _answer(c)).generate("설명")
+            self.assertEqual(result, {"status": expected}, content)
+
+    async def test_w18_health_waits_for_single_slot(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        order = []
+        async def handler(request):
+            order.append(request.url.path)
+            if request.method == "GET":
+                return httpx.Response(200, json={"status": "ok"})
+            entered.set()
+            await release.wait()
+            return _answer("조회 결과는 네 건입니다.")
+        client = self.stub(handler)
+        generation = asyncio.create_task(client.generate("설명"))
+        await asyncio.wait_for(entered.wait(), 1)
+        health = asyncio.create_task(client.health())
+        await asyncio.sleep(0.05)
+        self.assertFalse(health.done())  # queued behind the generation
+        release.set()
+        self.assertEqual((await generation)["status"], "complete")
+        self.assertTrue(await asyncio.wait_for(health, 2))
+        self.assertEqual(order, ["/v1/chat/completions", "/health"])
+
+
+class ExplanationTests(TestCase):
+    def setUp(self):
+        self.answer = types.MethodType(e03.Explanations.answer, self)
+        self.queue = types.MethodType(e03.Explanations.queue, self)
+        e03.Explanations.setUp(self)
+
+    def test_w20_empty_output_fallback_not_retry(self):
+        self.model.generate.return_value = {"status": "empty"}
+        response = self.client.post(self.url)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["status"], "fallback")
+        self.assertEqual(body["rejection_reason"], "EMPTY_OUTPUT")
+        self.assertIsNone(body["text"])
+        self.assertIn(["result_count", 2], body["report"]["rows"])
+
+    def test_w15_alert_facts_use_alert_priority(self):
+        key = self.queue()
+        facts = Facts(analysis_id=self.aid, result_count=2, status="complete",
+                      event_ids=["first", "last"], rule_hit_count=1,
+                      severity="High")
+        self.model.generate = AsyncMock(return_value={
+            "status": "complete", "text": "조회 결과는 2건입니다."})
+        with patch.object(self.worker, "_facts", return_value=facts):
+            asyncio.run(self.worker.run_once(key))
+        self.assertEqual(self.model.generate.call_args.kwargs["priority"],
+                         Priority.ALERT)
+
+
+class ObservabilityTests(TestCase):
+    def setUp(self):
+        f01.StartupAndMetricsTests.setUp(self)
+
+    def test_w22_dashboard_recomputes_on_request(self):
+        from fastapi.testclient import TestClient
+        from src.api.main import create_app
+        admin = self.store.create_user("admin2", f01.PASSWORD)
+        self.store.grant(admin, scope_id="a", host_id=None, actor_id=None,
+                         role="admin")
+        app = create_app(self.store, investigation_index=f01.FakeIndex(),
+                         inference_client=f01.FakeLlama(True))
+        with TestClient(app, raise_server_exceptions=False) as client:
+            login = client.post("/api/v2/auth/login", json={
+                "username": "admin2", "password": f01.PASSWORD})
+            headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+            self.assertIn("ready", client.get("/ops/dashboard",
+                                              headers=headers).text)
+            app.state.investigation_index = object()  # index becomes unusable
+            body = client.get("/ops/dashboard", headers=headers).text
+            self.assertIn("vector_index_unusable", body)
+            self.assertIn("skipped", body)  # W26 later stages skipped
+
+    def test_w23_vector_readiness_requires_usable_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "junk.txt").write_text("x")
+            status = probe_vector(None, vector_dir=root)
+            self.assertEqual((status.status, status.reason),
+                             ("not_ready", "vector_index_unusable"))
+            index = open_index(create=True, directory=root / "index")
+            self.assertEqual(probe_vector(None, vector_dir=root / "index").status,
+                             "ready")
+            self.assertEqual(probe_vector(index).status, "ready")
+        self.assertEqual(probe_vector(object()).status, "not_ready")
+
+    def test_w24_heartbeat_only_from_worker_processed_jobs(self):
+        naive = f01.NOW.replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            conn.execute(insert(explanations).values(
+                explanation_id="queued", analysis_id="a", owner_id="o",
+                status="queued", attempt_count=0, max_attempts=3,
+                created_at=naive - timedelta(seconds=5),
+                updated_at=naive - timedelta(seconds=5)))
+        snap = collect_metrics(self.engine, now=naive,
+                               vector_dir=Path("/nonexistent-xyz"))
+        self.assertIsNone(snap.explain_worker_heartbeat_age_seconds)
+        with self.engine.begin() as conn:
+            conn.execute(insert(explanations).values(
+                explanation_id="done", analysis_id="a", owner_id="o",
+                status="verified", attempt_count=1, max_attempts=3,
+                created_at=naive - timedelta(seconds=100),
+                updated_at=naive - timedelta(seconds=100)))
+        snap = collect_metrics(self.engine, now=naive,
+                               vector_dir=Path("/nonexistent-xyz"))
+        self.assertEqual(snap.explain_worker_heartbeat_age_seconds, 100)
+
+
+class BundleTests(TestCase):
+    def setUp(self):
+        f01.BundleTests.setUp(self)
+
+    def test_w25_generic_terms_rejected_actual_licenses_recorded(self):
+        from build_offline_bundle import _model_terms, _pinned_licenses
+        licenses = _pinned_licenses("requirements-d01.txt", [])
+        by_name = {entry["name"].lower(): entry["license"] for entry in licenses}
+        self.assertEqual(by_name["fastapi"], "MIT")
+        self.assertEqual(by_name["uvicorn"], "BSD-3-Clause")
+        self.assertTrue(all("see " not in entry["license"] for entry in licenses))
+        self.assertEqual(_model_terms(["m|Apache-2.0|air-gapped use only"])[0]
+                         ["license"], "Apache-2.0")
+        with self.assertRaises(BundleError):
+            build_bundle(self.root / "generic", release_version="1",
+                         commit="b" * 40, wheel_dir=self.wheels,
+                         licenses=[{"name": "python-dependencies",
+                                    "license": "see bundled license notices"}])
+        with self.assertRaises(BundleError):
+            build_bundle(self.root / "noterms", release_version="1",
+                         commit="b" * 40, wheel_dir=self.wheels,
+                         gguf_model=self.gguf,
+                         licenses=[{"name": "x", "license": "MIT"}])
+        manifest = json.loads((self.bundle / "manifest.json").read_text())
+        manifest["model_terms"] = [{"name": "approved-gguf",
+                                    "terms": "see model terms in bundle"}]
+        (self.bundle / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaises(BundleError):
+            verify_bundle(self.bundle)
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

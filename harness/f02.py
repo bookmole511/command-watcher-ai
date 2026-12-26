@@ -144,7 +144,7 @@ def verify_restore(engine, index, revoked):
 
 
 class Synthetic:
-    async def generate(self, prompt):
+    async def generate(self, prompt, **kwargs):
         # Force the real E03 deterministic fallback, without fabricating a verdict.
         return {"status": "complete", "text": "{}"}
 
