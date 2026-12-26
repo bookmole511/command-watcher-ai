@@ -288,3 +288,23 @@ index_members = Table("index_members", index_metadata,
     Column("scope_id", String(128), primary_key=True),
     Column("event_id", String(128), primary_key=True),
     Column("indexed_at", UTC_DT, nullable=False), **OPTIONS)
+
+
+explanations = Table("explanations", auth_metadata,
+    Column("explanation_id", String(36), primary_key=True),
+    Column("analysis_id", String(36), ForeignKey(analyses.c.analysis_id), nullable=False),
+    Column("owner_id", String(36), nullable=False),
+    Column("status", String(20), nullable=False),
+    Column("attempt_count", Integer, nullable=False, default=0),
+    Column("max_attempts", Integer, nullable=False, default=3),
+    Column("created_at", UTC_DT, nullable=False),
+    Column("updated_at", UTC_DT, nullable=False),
+    Column("next_retry_at", UTC_DT),
+    Column("lease_until", UTC_DT),
+    Column("lease_token", String(36)),
+    Column("last_error_code", String(40)),
+    Column("rejection_reason", String(40)),
+    Column("report", JSON(none_as_null=True)),
+    Column("verified_text", Text),
+    Index("ix_explanation_due", "status", "next_retry_at"),
+    Index("ix_explanation_owner", "owner_id", "created_at"), **OPTIONS)

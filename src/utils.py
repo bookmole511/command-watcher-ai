@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 
 
-class AgentIntent(BaseModel):
+class AgentIntent(BaseModel, extra="forbid", strict=True):
     """Router가 판단하는 Intent 구조"""
     intent: Literal[
         "anomaly", 

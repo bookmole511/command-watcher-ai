@@ -1,12 +1,12 @@
 """Optional generation over scoped, numeric facts. Never probe on the core path."""
-import re
+import asyncio
 
 from fastapi import Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
+from src.access.explain_worker import ExplainWorker, enqueue, read
 from src.api.access_router import repository_for
-from src.api.contracts import looks_like_internal_leak
+from src.api.access import AccessFailure
 from src.llm import InferenceConfig, InternalLlamaClient
 
 
@@ -31,17 +31,29 @@ def install_inference(app, inference_client):
         return JSONResponse({"status": "unavailable"}, status_code=503)
 
     @app.post("/api/v2/analyses/{analysis_id}/explanation")
-    async def explanation(analysis_id: str, request: Request):
-        repo = await run_in_threadpool(repository_for, request)
-        record = await run_in_threadpool(repo.get_analysis, analysis_id)
-        client = app.state.inference
-        count = record.get("result_count")
-        if client and record.get("status") == "complete" and type(count) is int:
-            # Do not forward the caller's query, command strings, identities or scope IDs.
-            result = await client.generate(f"조회 결과가 {count}건입니다. 의미를 한 문장으로 설명하세요.")
-            text = result.get("text", "")
-            if (result["status"] == "complete" and not looks_like_internal_leak(text)
-                    and re.fullmatch(r"[가-힣0-9 .,!?%()\n]+", text) and re.search("[가-힣]", text)):
-                await run_in_threadpool(repo.get_analysis, analysis_id)
-                return result
-        return JSONResponse({"status": "unavailable"}, status_code=503)
+    def explanation(analysis_id: str, request: Request, defer: bool = False):
+        repo = repository_for(request)
+        key = enqueue(repo, analysis_id)
+        headers = {"Location": f"/api/v2/explanations/{key}"}
+        if defer:
+            return JSONResponse({"status": "queued", "explanation_id": key}, 202, headers)
+        try:
+            asyncio.run(ExplainWorker(repo._store, app.state.inference).run_once(key))
+            item = read(repo, key)
+            if item["status"] in ("verified", "fallback"):
+                return JSONResponse(item, headers=headers)
+            if item["status"] in ("running", "queued"):
+                return JSONResponse(item, 202, headers)
+        except AccessFailure:
+            raise
+        except Exception:
+            pass
+        return JSONResponse({"status": "unavailable"}, 503, headers)
+
+    @app.get("/api/v2/explanations/retries")
+    def retries(request: Request):
+        return read(repository_for(request))
+
+    @app.get("/api/v2/explanations/{explanation_id}")
+    def detail(explanation_id: str, request: Request):
+        return read(repository_for(request), explanation_id)
