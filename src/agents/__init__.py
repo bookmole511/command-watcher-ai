@@ -1,16 +1,15 @@
-# src/agents/__init__.py
-from .router import RouterAgent
-from .anomaly_agent import AnomalyAgent
-from .query_agent import QueryAgent
-from .recommendation_agent import RecommendationAgent
-from .compliance_agent import ComplianceAgent
-from .incident_agent import IncidentAgent
+"""Keep D03 and the API independent of the optional LLM/vector stack."""
+from importlib import import_module
 
-__all__ = [
-    "RouterAgent", "AnomalyAgent", "QueryAgent",
-    "RecommendationAgent", "ComplianceAgent", "IncidentAgent"
-]
+_MODULES = {
+    "RouterAgent": "router", "AnomalyAgent": "anomaly_agent",
+    "QueryAgent": "query_agent", "RecommendationAgent": "recommendation_agent",
+    "ComplianceAgent": "compliance_agent", "IncidentAgent": "incident_agent",
+}
+__all__ = list(_MODULES)
 
-# 경로 문제 해결
-from src.utils import add_project_root_to_path
-add_project_root_to_path()
+
+def __getattr__(name):
+    if name not in _MODULES:
+        raise AttributeError(name)
+    return getattr(import_module(f".{_MODULES[name]}", __name__), name)

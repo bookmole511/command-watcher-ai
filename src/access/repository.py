@@ -143,3 +143,27 @@ class ScopedRepository:
                 analyses.c.access_version==ctx.access_version,analyses.c.grant_digest==ctx.digest))
             return _MISSING if result is None else {"analysis_id":analysis_id,**result}
         return self._run("analyses.detail",read)
+
+    def run_analysis(self, plan):
+        """Read and persist under the same revalidated grant snapshot."""
+        from src.access.query_execution import execute_plan
+
+        def run(conn, ctx):
+            items = execute_plan(conn, ctx, plan)
+            if items is None:
+                return None
+            size = items[0].get("event_count", items[0].get("user_count", len(items))) if items else 0
+            result = {
+                "operation": plan.operation, "items": items, "result_count": size,
+                "status": "complete" if size else "empty",
+                "scope_ids": sorted({g.scope_id for g in ctx.grants if g.role in READ_ROLES}),
+            }
+            if plan.start:
+                result.update(start_utc=plan.start.isoformat(), end_utc_exclusive=plan.end.isoformat())
+            analysis_id = str(uuid4())
+            conn.execute(insert(analyses).values(
+                analysis_id=analysis_id, owner_id=ctx.user_id, access_version=ctx.access_version,
+                grant_digest=ctx.digest, result=result, created_at=self._store.now(conn)))
+            return {"analysis_id": analysis_id, **result}
+
+        return self._run("analyses.execute", run, (None, plan.host_id, None))
