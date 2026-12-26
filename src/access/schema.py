@@ -265,3 +265,26 @@ collector_rows = Table("collector_rows", detector_metadata,
     Column("gap_start", BigInteger),
     Column("gap_end", BigInteger),
     **OPTIONS)
+
+
+# E01 is provisioned separately by the index operator, never on API startup.
+index_metadata = MetaData(schema=AUTH_SCHEMA)
+index_runs = Table("index_runs", index_metadata,
+    Column("run_id", Integer, primary_key=True, autoincrement=True),
+    Column("started_at", UTC_DT, nullable=False),
+    Column("finished_at", UTC_DT),
+    Column("status", String(16), nullable=False),
+    Column("watermark", UTC_DT),
+    Column("scope_id", String(128)),
+    Column("event_id", String(128)),
+    Column("indexed_count", Integer, nullable=False, default=0),
+    Column("deleted_count", Integer, nullable=False, default=0), **OPTIONS)
+index_deletions = Table("index_deletions", index_metadata,
+    Column("scope_id", String(128), primary_key=True),
+    Column("event_id", String(128), primary_key=True),
+    Column("requested_at", UTC_DT, nullable=False),
+    Column("applied_at", UTC_DT), **OPTIONS)
+index_members = Table("index_members", index_metadata,
+    Column("scope_id", String(128), primary_key=True),
+    Column("event_id", String(128), primary_key=True),
+    Column("indexed_at", UTC_DT, nullable=False), **OPTIONS)
