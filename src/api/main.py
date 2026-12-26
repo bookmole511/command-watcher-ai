@@ -1,4 +1,4 @@
-"""D01/D02 secured API shell. D03 will provide the scoped analysis executor."""
+"""D01–D03 scoped API."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -12,13 +12,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.access import AccessFailure, AccessStore
 from src.api.access_router import LoginLimiter, create_access_router, repository_for
 from src.api.contracts import build_public_error_response, build_query_compat_response
 from src.api.investigation_router import create_investigation_router
 from src.access.repository import ScopedRepository
+from src.agents.query_agent import ScopedAnalysisExecutor as D03Executor, clarification
 
 TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
 STATIC = Path(__file__).resolve().parent / "static"
@@ -30,6 +31,7 @@ class ScopedAnalysisExecutor(Protocol):
 
 
 class QueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     query: str=Field(max_length=8192)
     # Accepted for display-client compatibility but not used as a checkpoint ID.
     thread_id: str|None=Field(default=None,max_length=128)
@@ -53,7 +55,8 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
     app.state.access_store=access_store
     app.state.access_lock=Lock()
     app.state.login_limiter=LoginLimiter()
-    app.state.scoped_executor=scoped_executor
+    app.state.d03=D03Executor()
+    app.state.scoped_executor=scoped_executor if scoped_executor is not None else app.state.d03
 
     @app.middleware("http")
     async def request_context(request: Request,call_next):
@@ -115,29 +118,42 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
         # D02 authenticated UI. The legacy localStorage/CDN page is not served.
         return HTMLResponse((TEMPLATES / "index.html").read_text(encoding="utf-8"))
 
+    @app.post("/api/v2/analyses")
     @app.post("/query")
-    def query(body: QueryRequest,request: Request):
-        start=time.monotonic()
+    def query(body: QueryRequest, request: Request):
+        start = time.monotonic()
+        compat = request.url.path == "/query"
+        executor = app.state.scoped_executor if compat else app.state.d03
         try:
-            repo=repository_for(request)
-            before=repo.context()
             if not body.query.strip():
-                return error_response(request,"INVALID_QUERY",400,round(time.monotonic()-start,2))
-            executor=request.app.state.scoped_executor
-            # The legacy Workflow invokes raw command_history SQL and unscoped
-            # Chroma; there is no production fallback until D03 implements plans.
-            if executor is None:
-                return error_response(request,"WORKFLOW_UNAVAILABLE",503,round(time.monotonic()-start,2))
-            result=executor(body.query.strip(),repo)
-            after=repo.context()
-            if before.access_version!=after.access_version or before.digest!=after.digest:
-                raise AccessFailure("ACCESS_DENIED",403)
-            payload,status=build_query_compat_response(result,execution_time=round(time.monotonic()-start,2))
-            return JSONResponse(status_code=status,content=payload)
+                return error_response(request, "INVALID_QUERY", 400)
+            repo = repository_for(request)
+            if isinstance(executor, D03Executor):
+                repo.context()  # Require a live session and read grant even for clarification.
+                plan = executor.prepare(body.query.strip())
+                if plan is None:
+                    if compat and body.query.isascii():
+                        return error_response(request, "WORKFLOW_UNAVAILABLE", 503)
+                    result = clarification()
+                    if not compat:
+                        return result["structured_response"]
+                else:
+                    result = executor.execute(plan, repo)
+            else:
+                before = repo.context()
+                result = executor(body.query.strip(), repo)
+                after = repo.context()
+                if before.access_version != after.access_version or before.digest != after.digest:
+                    raise AccessFailure("ACCESS_DENIED", 403)
+            if not compat:
+                return result["structured_response"]
+            payload, status = build_query_compat_response(
+                result, execution_time=round(time.monotonic() - start, 2))
+            return JSONResponse(status_code=status, content=payload)
         except AccessFailure as exc:
-            return error_response(request,exc.code,exc.status,round(time.monotonic()-start,2))
+            return error_response(request, exc.code, exc.status)
         except Exception:
-            return error_response(request,"INTERNAL_ERROR",503,round(time.monotonic()-start,2))
+            return error_response(request, "WORKFLOW_UNAVAILABLE", 503)
 
     app.include_router(create_access_router())
     app.include_router(create_investigation_router())
