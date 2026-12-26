@@ -45,6 +45,8 @@ class RouterAgent:
     def __call__(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """Router 실행"""
         user_query = state["user_query"]
+        state.pop("validated_plan", None)
+        state.pop("needs_confirmation", None)
         
         try:
             # Router 실행
@@ -53,19 +55,25 @@ class RouterAgent:
                 "format_instructions": self.parser.get_format_instructions()
             })
             
+            # A classifier can suggest a route, never a query or a tool call.
+            result = AgentIntent.model_validate(result.model_dump())
+            if result.intent == "query":
+                from src.agents.query_planner import Aggregate, CountEvents, Logs, choose_query_plan
+                plan = choose_query_plan(user_query)
+                if isinstance(plan, (Aggregate, CountEvents, Logs)) and plan.tool == "mysql":
+                    state["validated_plan"] = plan
+                else:
+                    state["needs_confirmation"] = True
             # State 업데이트
             state["intent"] = result.intent
-            state["reasoning"] = result.reasoning
+            state["reasoning"] = "허용된 의도로 분류했습니다."
             state["selected_agent"] = f"{result.intent}_agent"
             
             # 메시지 추가
             from langchain_core.messages import AIMessage
             state.setdefault("messages", []).append(
-                AIMessage(content=f"Intent: {result.intent}\nReasoning: {result.reasoning}")
+                AIMessage(content=f"Intent: {result.intent}")
             )
-            
-            print(f"Router intent: {result.intent} (reason: {result.reasoning[:80]}...)")
-            
         except Exception:
             state["error"] = "Router unavailable"
             state["intent"] = "general"

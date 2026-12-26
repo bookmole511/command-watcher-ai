@@ -176,6 +176,6 @@ class IsolationTests(TestCase):
             self.assertEqual(failure.status_code, 503)
             self.assertEqual(failure.json(), {"status": "unavailable"})
             self.app.state.inference = stub(lambda _: answer())
-            self.assertEqual(self.client.post(url).json()["status"], "complete")
+            self.assertEqual(self.client.post(url).json()["status"], "verified")
             self.store.revoke_grant(self.grant)
-            self.assertEqual(self.client.post(url).status_code, 404)
+            self.assertEqual(self.client.post(url).status_code, 403)

@@ -19,8 +19,8 @@ WATCHER_LLM_ALLOWED_HOSTS에 사설 IP, 사설 CIDR 또는 고정 별칭을 쉼�
 HTTP 프록시와 리디렉션은 비활성화된다. HTTP 평문이므로 신뢰한 격리망에서만 사용한다.
 
 - GET /health/live는 Watcher 자체만 확인한다. GET /health/llm은 별도로 최대 2초 동안 서버 상태를 조회한다.
-- 인증 후 POST /api/v2/analyses/{analysis_id}/explanation은 본인의 완료된 분석 건수만 설명한다.
-  권한을 재확인하며 모델 또는 출력 검증 실패 시 503 unavailable을 반환한다.
+- 인증 후 POST /api/v2/analyses/{analysis_id}/explanation은 본인의 저장된 분석에서 [E03 허용 근거](../../docs/E03_EXPLANATIONS.md)만 설명한다.
+  권한을 재확인하며 추론 장애 시 503 unavailable, 근거 불일치 시 200 fallback을 반환한다.
 - 시간 단위는 초다. 전체 시간에는 대기와 HTTP 호출이 포함된다. 경보, 대화형 요청, 백그라운드 순으로
   대기열을 처리한다. 같은 등급은 도착 순서다. 진행 중인 생성을 우선순위만으로 중단하지 않는다.
   취소 이벤트는 대기표를 제거하거나 진행 중 HTTP 요청을 취소한다. 서버 측 연산 종료 시점은 서버에 달려 있다.
