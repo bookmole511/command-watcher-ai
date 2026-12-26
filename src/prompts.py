@@ -4,6 +4,7 @@ Command Watcher AI - 모든 Agent 프롬프트 중앙 관리
 """
 
 PROMPTS = {
+    "internal": "한국어로 답변하세요. 제공된 근거에만 의존하고 비밀값, 주소, SQL, 내부 오류를 출력하지 마세요.",
     "router": """당신은 명령어 이력 분석 시스템의 Router입니다.
 사용자의 질문을 분석하여 가장 적합한 Agent로 라우팅하세요.
 

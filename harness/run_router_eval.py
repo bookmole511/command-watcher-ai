@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 from src.agents.router import RouterAgent
 from src.graph.state import create_initial_state
-from src.llm import create_chat_ollama
+from src.llm import router_model
 
 
 DEFAULT_CASES = ROOT / "harness" / "router_cases.json"
@@ -32,7 +32,7 @@ def load_cases(path: Path) -> List[Dict[str, Any]]:
 
 
 def run_eval(cases: List[Dict[str, Any]], limit: int | None = None) -> Dict[str, Any]:
-    llm = create_chat_ollama(num_predict=256)
+    llm = router_model()
     router = RouterAgent(llm)
     selected_cases = cases[:limit] if limit else cases
     results = []
