@@ -1,12 +1,30 @@
 """D03 SQLAlchemy Core compiler for the detector's redacted event projection."""
 from datetime import timezone
 
-from sqlalchemy import and_, case, distinct, func, or_, select
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy import Integer, and_, case, distinct, func, or_, select
 
 from src.access.repository import event_predicate
 from src.access.schema import events
 from src.agents.query_planner import Aggregate, CountEvents, Logs
 from src.api.contracts import sanitize_public_payload
+
+
+class JsonArrayLength(FunctionElement):
+    type = Integer()
+    inherit_cache = True
+
+
+@compiles(JsonArrayLength, "mysql")
+@compiles(JsonArrayLength, "mariadb")
+def _mysql_length(element, compiler, **kw):
+    return "JSON_LENGTH(%s)" % compiler.process(element.clauses, **kw)
+
+
+@compiles(JsonArrayLength, "sqlite")
+def _sqlite_length(element, compiler, **kw):
+    return "json_array_length(%s)" % compiler.process(element.clauses, **kw)
 
 
 def compile_plan(plan, ctx, *, actor_id=None):
@@ -34,7 +52,7 @@ def compile_plan(plan, ctx, *, actor_id=None):
         legacy = c.raw_text_redacted.contains(plan.command_contains, autoescape=True)
         if isinstance(plan, CountEvents):
             # Exact counts require B02 argv (executable at index zero).
-            argv.append(func.json_array_length(c.argv_redacted) == len(tokens))
+            argv.append(JsonArrayLength(c.argv_redacted) == len(tokens))
             argv.append(c.argv_redacted[0].as_string() == tokens[0])
         predicates.append(or_(and_(*argv), legacy))
 

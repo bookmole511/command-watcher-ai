@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, insert, select
+from sqlalchemy.dialects import mysql, sqlite
 from sqlalchemy.dialects.mysql.mariadb import MariaDBDialect
 from sqlalchemy.pool import StaticPool
 
@@ -62,7 +63,7 @@ class ExecutionTests(unittest.TestCase):
         self.uid = self.store.create_user("reader", password)
         self.grant = self.store.grant(self.uid, scope_id="a", host_id="h1",
                                       actor_id="x", role="analyst")
-        self.store.grant(self.uid, scope_id="a", host_id="h2", actor_id="y", role="analyst")
+        self.second_grant = self.store.grant(self.uid, scope_id="a", host_id="h2", actor_id="y", role="analyst")
         with self.engine.begin() as conn:
             for eid, scope, host, actor, code, day in [
                 ("first", "a", "h1", "x", 1, 1), ("last", "a", "h2", "y", None, 1),
@@ -139,7 +140,30 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(record["result"]["scope_ids"], ["a"])
         self.assertEqual(self.repo.get_analysis(result["analysis_id"]), result)
 
-    def test_no_sql_for_unsupported_inputs(self):
+    def test_command_count_length_dialects(self):
+        stmt = compile_plan(plan("어제 pip install torch 실패 건수"), self.repo.context())
+        for dialect in (MariaDBDialect(), mysql.dialect()):
+            with self.subTest(dialect=dialect.name):
+                sql = str(stmt.compile(dialect=dialect))
+                self.assertIn("JSON_LENGTH(events.argv_redacted)", sql)
+                self.assertNotIn("json_array_length", sql.lower())
+        self.assertIn("json_array_length(events.argv_redacted)",
+                      str(stmt.compile(dialect=sqlite.dialect())))
+
+    def test_auth_precedes_clarification(self):
+        with patch.object(self.app.state.d03, "prepare") as prepare:
+            for path in ("/query", "/api/v2/analyses"):
+                response = self.client.post(path, json={"query": "어제 오늘 로그"},
+                    headers={"Authorization": "Bearer " + "x" * 43})
+                self.assertEqual(response.status_code, 401)
+            self.store.revoke_grant(self.grant)
+            self.store.revoke_grant(self.second_grant)
+            for path in ("/query", "/api/v2/analyses"):
+                response = self.client.post(path, json={"query": "어제 오늘 로그"})
+                self.assertEqual(response.status_code, 403)
+            prepare.assert_not_called()
+
+    def test_no_analysis_sql_for_unsupported_inputs(self):
         spy = Mock()
         event.listen(self.engine, "before_cursor_execute", spy)
         for path in ("/query", "/api/v2/analyses"):
@@ -149,7 +173,11 @@ class ExecutionTests(unittest.TestCase):
             with patch.object(self.app.state.d03, "planner", side_effect=RuntimeError("private")):
                 response = self.client.post(path, json={"query": "로그"})
                 self.assertNotIn("private", response.text)
-        spy.assert_not_called()
+        self.assertTrue(spy.called)
+        for call in spy.call_args_list:
+            sql = call.args[2].lower()
+            self.assertNotIn("events", sql)
+            self.assertNotIn(analyses.name, sql)
 
     def test_compatibility_and_fail_closed(self):
         data = self.client.post("/query", json={"query": "어제 dev1 로그"}).json()

@@ -127,11 +127,9 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
         try:
             if not body.query.strip():
                 return error_response(request, "INVALID_QUERY", 400)
+            repo = repository_for(request)
             if isinstance(executor, D03Executor):
-                # Reject non-executable input before session or event SQL.
-                auth = request.headers.get("authorization", "").split()
-                if len(auth) != 2 or auth[0].lower() != "bearer" or len(auth[1]) != 43:
-                    return error_response(request, "AUTH_REQUIRED", 401)
+                repo.context()  # Require a live session and read grant even for clarification.
                 plan = executor.prepare(body.query.strip())
                 if plan is None:
                     if compat and body.query.isascii():
@@ -140,9 +138,8 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
                     if not compat:
                         return result["structured_response"]
                 else:
-                    result = executor.execute(plan, repository_for(request))
+                    result = executor.execute(plan, repo)
             else:
-                repo = repository_for(request)
                 before = repo.context()
                 result = executor(body.query.strip(), repo)
                 after = repo.context()
