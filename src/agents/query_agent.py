@@ -1,5 +1,6 @@
 """D03 entry point. No fallback to legacy SQL or vector retrieval."""
 from src.agents.query_planner import Aggregate, CountEvents, Logs, choose_query_plan
+from src.graph.workflow import ReportPlan, prepare_intent
 from src.api.access import AccessFailure
 
 
@@ -9,10 +10,10 @@ class ScopedAnalysisExecutor:
 
     def prepare(self, query):
         try:
-            plan = self.planner(query)
+            plan = prepare_intent(query, self.planner)
         except Exception:
             return None
-        return plan if isinstance(plan, (Aggregate, CountEvents, Logs)) and plan.tool == "mysql" else None
+        return plan if isinstance(plan, (Aggregate, CountEvents, Logs, ReportPlan)) and plan.tool == "mysql" else None
 
     def execute(self, plan, repository):
         before = repository.context()
@@ -23,9 +24,10 @@ class ScopedAnalysisExecutor:
         if result is None:
             return clarification()
         return {
-            "intent": "query", "analysis_status": result["status"],
+            "intent": plan.operation if isinstance(plan, ReportPlan) else "query",
+            "analysis_status": result["status"],
             "result_count": result["result_count"], "structured_response": result,
-            "final_response": f"조회 결과 {result['result_count']}건입니다.",
+            "final_response": result.get("summary", f"조회 결과 {result['result_count']}건입니다."),
         }
 
     def __call__(self, user_query, repository):

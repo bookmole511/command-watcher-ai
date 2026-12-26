@@ -149,15 +149,17 @@ class ScopedRepository:
         from src.access.query_execution import execute_plan
 
         def run(conn, ctx):
-            items = execute_plan(conn, ctx, plan)
-            if items is None:
+            from src.graph.workflow import ReportPlan
+            output = execute_plan(conn, ctx, plan)
+            if output is None:
                 return None
-            size = items[0].get("event_count", items[0].get("user_count", len(items))) if items else 0
-            result = {
-                "operation": plan.operation, "items": items, "result_count": size,
-                "status": "complete" if size else "empty",
-                "scope_ids": sorted({g.scope_id for g in ctx.grants if g.role in READ_ROLES}),
-            }
+            if isinstance(plan, ReportPlan):
+                result = output
+            else:
+                size = output[0].get("event_count", output[0].get("user_count", len(output))) if output else 0
+                result = {"operation": plan.operation, "items": output, "result_count": size,
+                          "status": "complete" if size else "empty"}
+            result["scope_ids"] = sorted({g.scope_id for g in ctx.grants if g.role in READ_ROLES})
             if plan.start:
                 result.update(start_utc=plan.start.isoformat(), end_utc_exclusive=plan.end.isoformat())
             analysis_id = str(uuid4())

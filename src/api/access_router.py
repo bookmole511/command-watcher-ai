@@ -172,6 +172,7 @@ def create_access_router():
 
     @router.get("/analyses/{analysis_id}")
     def analysis_detail(request: Request,analysis_id:str):
-        return repository_for(request).get_analysis(analysis_id)
+        from src.api.contracts import sanitize_public_payload
+        return sanitize_public_payload(repository_for(request).get_analysis(analysis_id))
 
     return router

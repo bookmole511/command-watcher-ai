@@ -6,7 +6,10 @@ from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy import Integer, and_, case, distinct, func, or_, select
 
 from src.access.repository import event_predicate
-from src.access.schema import events
+from src.access.schema import collector_rows, events, rule_hits
+from src.agents.compliance_agent import compliance_report
+from src.agents.recommendation_agent import CATALOG, recommendation_report
+from src.graph.workflow import ReportPlan
 from src.agents.query_planner import Aggregate, CountEvents, Logs
 from src.api.contracts import sanitize_public_payload
 
@@ -27,7 +30,7 @@ def _sqlite_length(element, compiler, **kw):
     return "json_array_length(%s)" % compiler.process(element.clauses, **kw)
 
 
-def compile_plan(plan, ctx, *, actor_id=None):
+def _filters(plan, ctx, actor_id=None):
     c = events.c
     predicates = [event_predicate(ctx)]
     if plan.user_name:
@@ -39,6 +42,12 @@ def compile_plan(plan, ctx, *, actor_id=None):
     if plan.start:
         predicates.extend((c.occurred_at >= plan.start.astimezone(timezone.utc).replace(tzinfo=None),
                            c.occurred_at < plan.end.astimezone(timezone.utc).replace(tzinfo=None)))
+    return predicates
+
+
+def compile_plan(plan, ctx, *, actor_id=None):
+    c = events.c
+    predicates = _filters(plan, ctx, actor_id)
     outcome = {"failure": c.exit_code != 0, "success": c.exit_code == 0,
                "unknown": c.exit_code.is_(None)}.get(plan.outcome)
     if plan.exit_code is not None:
@@ -112,6 +121,9 @@ def execute_plan(conn, ctx, plan):
         if actors:
             actor_id = actors[0]
 
+    if isinstance(plan, ReportPlan):
+        return sanitize_public_payload(_report(conn, ctx, plan, actor_id))
+
     items = []
     for row in conn.execute(compile_plan(plan, ctx, actor_id=actor_id)).mappings():
         item = dict(row)
@@ -122,3 +134,94 @@ def execute_plan(conn, ctx, plan):
             item["command"] = " ".join(argv)
         items.append(sanitize_public_payload(item))
     return items
+
+
+def _counts():
+    code = events.c.exit_code
+    return (func.count().label("total_events"), func.count(code).label("known"),
+            func.count(case((code == 0, 1))).label("success_count"))
+
+
+def _rates(row):
+    stats = dict(row)
+    known, success = stats["known"], stats["success_count"]
+    rate = round(100 * success / known, 1) if known else None
+    stats.update(unknown=stats["total_events"] - known, failure_count=known - success,
+                 success_rate=rate, success_rate_display=f"{rate:.1f}%" if known else None)
+    return stats
+
+
+def event_stats(conn, filters):
+    return _rates(conn.execute(select(*_counts()).where(*filters)).mappings().one())
+
+
+def audit_hits(conn, filters):
+    e, h = events.c, rule_hits.c
+    return conn.execute(select(e.scope_id, e.event_id, e.occurred_at, e.actor_name,
+        h.rule_hit_id, h.rule_id, h.severity).select_from(events.join(rule_hits, and_(
+            e.scope_id == h.scope_id, e.event_id == h.event_id))).where(*filters).order_by(
+            e.occurred_at, e.scope_id, e.event_id, h.rule_hit_id)).all()
+
+
+def collection_health(conn, filters, plan):
+    # B05 sequence numbers start at one. A heartbeat advertises a watermark,
+    # but cannot fill a missing delivery. Retries count once per collector.
+    e, r = events.c, collector_rows.c
+    covered = select(r.line_no).where(
+        r.scope_id == e.scope_id, r.collector_id == e.collector_id,
+        r.event_id == e.event_id, r.outcome.in_(("accepted", "duplicate")),
+        r.sequence_no.is_not(None)).correlate(events).exists()
+    visible = select(e.scope_id, e.collector_id,
+        func.count(case((~covered, 1))).label("missing")).where(*filters).group_by(
+            e.scope_id, e.collector_id).subquery()
+    v = visible.c
+    start, end = (t.astimezone(timezone.utc).replace(tzinfo=None) for t in (plan.start, plan.end))
+    delivered = case((r.outcome != "heartbeat", r.sequence_no))
+    error = and_(r.received_at >= start, or_(r.outcome.in_(("conflict", "quarantine")),
+                                           r.gap_start.is_not(None), r.gap_end.is_not(None)))
+    stmt = select(v.missing, func.count(r.line_no).label("entries"),
+                  func.max(r.sequence_no).label("watermark"),
+                  func.count(distinct(delivered)).label("delivered"),
+                  func.count(case((error, 1))).label("errors")).select_from(
+        visible.outerjoin(collector_rows, and_(v.scope_id == r.scope_id,
+            v.collector_id == r.collector_id, r.received_at < end))).group_by(
+                v.scope_id, v.collector_id, v.missing)
+    gap = any(row.missing or not row.entries or row.errors or row.watermark is None or
+              row.watermark != row.delivered for row in conn.execute(stmt))
+    return {"gap": gap}
+
+
+def _commands(conn, filters):
+    col = events.c.command_redacted
+    stmt = select(col.label("command"), *_counts()).where(
+        *filters, col.in_(CATALOG)).group_by(col).order_by(func.count().desc(), col)
+    return [dict(_rates(row), use_count=row["total_events"])
+            for row in conn.execute(stmt).mappings() if row["command"] in CATALOG]
+
+
+def _report(conn, ctx, plan, actor_id):
+    filters = _filters(plan, ctx, actor_id)
+    if plan.operation == "compliance":
+        def read(source, *args):
+            try:
+                return source(conn, filters, *args)
+            except Exception:
+                # A failed statement is never evidence of zero matches.
+                return None
+
+        return compliance_report(plan, read(event_stats), read(audit_hits),
+                                 read(collection_health, plan))
+
+    stats = event_stats(conn, filters)
+    commands = _commands(conn, filters)
+    scope = plan.model_copy(update={"user_name": None})
+    candidates = _commands(conn, _filters(scope, ctx)) if plan.user_name else commands
+    reliable = [dict(item, total_uses=item["total_events"]) for item in candidates
+                if item["known"] >= 2 and item["success_rate"] >= 70]
+    c = events.c
+    recent = conn.execute(select(c.command_redacted, c.occurred_at, c.exit_code).where(
+        *filters, c.command_redacted.in_(CATALOG)).order_by(
+            c.occurred_at.desc(), c.scope_id, c.event_id).limit(25))
+    sequence = [dict(command=cmd, timestamp=t.replace(tzinfo=timezone.utc).isoformat(),
+                     exit_code=code) for cmd, t, code in recent if cmd in CATALOG]
+    return recommendation_report(plan, stats, commands, sequence, reliable)
