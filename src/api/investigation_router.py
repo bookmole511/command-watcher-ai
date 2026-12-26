@@ -1,11 +1,14 @@
-"""D02 scoped alert list/detail/triage and case registration."""
+"""D02/D04 scoped alert list/detail/triage and case registration."""
 from __future__ import annotations
+
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.requests import ClientDisconnect
 
+from src.access.session_summary import SessionRepository
 from src.api.access import AccessFailure
 from src.api.access_router import principal_for
 from src.access.investigation import InvestigationRepository
@@ -109,8 +112,55 @@ def _triage_state(body: AlertPatchRequest) -> str | None:
     return body.state if body.state is not None else body.status
 
 
+def _session_reader(request: Request):
+    store, identity = principal_for(request)
+    repo = SessionRepository(store, identity, request.state.request_id)
+    repo.context()
+    return repo
+
+
+def _utc(stamp):
+    if stamp.utcoffset() is None:
+        raise AccessFailure("INVALID_REQUEST", 422)
+    try:
+        value = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+    except (OverflowError, ValueError):
+        raise AccessFailure("INVALID_REQUEST", 422) from None
+    if value.year < 1000:
+        raise AccessFailure("INVALID_REQUEST", 422)
+    return value
+
+
+def _range(start, end):
+    start, end = _utc(start), _utc(end)
+    if start >= end:
+        raise AccessFailure("INVALID_REQUEST", 422)
+    return start, end
+
+
 def create_investigation_router():
     router = APIRouter(prefix="/api/v2", tags=["investigation"])
+
+    @router.get("/sessions/timeline")
+    def session_timeline(start: datetime, end: datetime,
+                         scope_id: str | None = Query(None, min_length=1, max_length=128),
+                         host_id: str | None = Query(None, min_length=1, max_length=128),
+                         actor_id: str | None = Query(None, min_length=1, max_length=64),
+                         repo: SessionRepository = Depends(_session_reader)):
+        return repo.report((scope_id, host_id, actor_id), evaluation=_range(start, end))
+
+    @router.get("/users/changes")
+    def user_changes(baseline_start: datetime, baseline_end: datetime,
+                     evaluation_start: datetime, evaluation_end: datetime,
+                     scope_id: str | None = Query(None, min_length=1, max_length=128),
+                     host_id: str | None = Query(None, min_length=1, max_length=128),
+                     actor_id: str | None = Query(None, min_length=1, max_length=64),
+                     repo: SessionRepository = Depends(_session_reader)):
+        baseline = _range(baseline_start, baseline_end)
+        evaluation = _range(evaluation_start, evaluation_end)
+        if baseline[1] > evaluation[0]:
+            raise AccessFailure("INVALID_REQUEST", 422)
+        return repo.report((scope_id, host_id, actor_id), baseline=baseline, evaluation=evaluation)
 
     @router.get("/alerts")
     def alert_list(request: Request,
