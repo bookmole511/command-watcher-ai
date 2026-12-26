@@ -5,7 +5,7 @@ events, detections, alerts or rule_hits through this repository: detector
 Alembic owns those tables.
 """
 from sqlalchemy import (
-    Boolean, Column, DateTime, Float, ForeignKey, ForeignKeyConstraint,
+    BigInteger, Boolean, Column, DateTime, Float, ForeignKey, ForeignKeyConstraint,
     Integer, JSON, Index, MetaData, String, Table, Text, UniqueConstraint,
     event as sqlalchemy_event, inspect, text, CheckConstraint,
 )
@@ -247,3 +247,21 @@ def ensure_case_evidence_immutable(bind):
 @sqlalchemy_event.listens_for(case_evidence, "after_create")
 def _install_case_evidence_triggers(target, connection, **_kwargs):
     _install_evidence_triggers(connection)
+
+
+# B05 read projection only. Detector owns migration 006.
+collector_rows = Table("collector_rows", detector_metadata,
+    Column("scope_id", String(128), primary_key=True),
+    Column("collector_id", String(128), primary_key=True),
+    Column("chunk_id", String(36), primary_key=True),
+    Column("line_no", Integer, primary_key=True),
+    Column("received_at", UTC_DT, nullable=False),
+    Column("outcome", String(16), nullable=False),
+    Column("reason", String(48)),
+    Column("source_kind", String(16), nullable=False),
+    Column("alert_only", Boolean, nullable=False),
+    Column("event_id", String(128)),
+    Column("sequence_no", BigInteger),
+    Column("gap_start", BigInteger),
+    Column("gap_end", BigInteger),
+    **OPTIONS)

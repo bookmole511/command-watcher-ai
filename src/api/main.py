@@ -88,6 +88,7 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
             body["request_id"]=request.state.request_id
             return JSONResponse(status_code=status,content=body,headers=headers)
         return JSONResponse(status_code=status,headers=headers,content={
+            **({"status": "unavailable", "score": None} if status == 503 else {}),
             "request_id":request.state.request_id,"code":code,
             "retryable":status in (429,503),"message":ERRORS.get(code,"Request failed.")
         })
@@ -146,6 +147,8 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
                 if before.access_version != after.access_version or before.digest != after.digest:
                     raise AccessFailure("ACCESS_DENIED", 403)
             if not compat:
+                if result.get("analysis_status") == "unavailable":
+                    return JSONResponse(status_code=503, content=result["structured_response"])
                 return result["structured_response"]
             payload, status = build_query_compat_response(
                 result, execution_time=round(time.monotonic() - start, 2))
