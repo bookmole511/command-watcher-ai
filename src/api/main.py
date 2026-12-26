@@ -50,7 +50,7 @@ ERRORS={
 }
 
 
-def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnalysisExecutor|None=None):
+def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnalysisExecutor|None=None, *, investigation_index=None):
     app=FastAPI(title="Command Watcher AI", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.access_store=access_store
     app.state.access_lock=Lock()
@@ -158,6 +158,8 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
         except Exception:
             return error_response(request, "WORKFLOW_UNAVAILABLE", 503)
 
+    from src.api.index_search import install_search
+    install_search(app, investigation_index)
     app.include_router(create_access_router())
     app.include_router(create_investigation_router())
     app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
