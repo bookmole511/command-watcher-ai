@@ -40,7 +40,6 @@ class TimelineEvent(BaseModel):
 
 class RootCauseCandidate(BaseModel):
     description: str
-    confidence: float  # 0.0 ~ 1.0
     supporting_evidence: List[str] = Field(default_factory=list)
 
 
@@ -179,12 +178,11 @@ def _generate_root_cause_candidates(timeline: List[TimelineEvent], chroma_contex
         return candidates
 
     # 가장 많은 실패가 발생한 명령어 근처
-    failed = [e for e in timeline if e.exit_code != 0]
+    failed = [e for e in timeline if e.exit_code is not None and e.exit_code != 0]
     if failed:
         candidates.append(
             RootCauseCandidate(
                 description=f"{failed[0].user_name} 사용자가 실패한 명령어 다수 실행 ({len(failed)}회)",
-                confidence=0.65,
                 supporting_evidence=[failed[0].command],
             )
         )
@@ -195,7 +193,6 @@ def _generate_root_cause_candidates(timeline: List[TimelineEvent], chroma_contex
         candidates.append(
             RootCauseCandidate(
                 description="외부 IP에서의 접속 후 의심스러운 활동",
-                confidence=0.55,
                 supporting_evidence=[f"Client IP: {external[0].client_ip}"],
             )
         )
@@ -209,7 +206,6 @@ def _generate_root_cause_candidates(timeline: List[TimelineEvent], chroma_contex
         candidates.append(
             RootCauseCandidate(
                 description=f"{risky[0].user_name} 사용자의 위험 명령어 실행",
-                confidence=0.75,
                 supporting_evidence=[risky[0].command],
             )
         )
@@ -240,7 +236,7 @@ def _incident_subject(ctx: Dict[str, Any], timeline: List[TimelineEvent]) -> str
     for event in timeline:
         score = 1
         command = event.command.lower()
-        if event.exit_code != 0:
+        if event.exit_code is not None and event.exit_code != 0:
             score += 2
         if any(token in command for token in ["curl ", "wget ", "nc ", "/etc/shadow", "/etc/passwd", "sudo -l"]):
             score += 4
@@ -291,6 +287,9 @@ class IncidentAgent:
         )
 
     def __call__(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        if self.mysql_tool is mysql_query_tool or self.chroma_tool is chroma_retriever:
+            return {"analysis_status": "unavailable", "error_code": "WORKFLOW_UNAVAILABLE",
+                    "final_response": "인증된 세션 타임라인을 이용해 주세요."}
         query = state["user_query"]
         ctx = _parse_incident_context(query)
 
@@ -308,6 +307,14 @@ class IncidentAgent:
         )
         timeline_data = [] if mysql_failed else (timeline_rows.get("data") or [])
 
+        # A legacy report can describe only one fully identified session.
+        # Never infer a chain from adjacency or from a missing identifier.
+        if len(timeline_data) > 1:
+            keys = {tuple(row.get(k) for k in ("scope_id", "host_id", "actor_id", "session_id"))
+                    for row in timeline_data}
+            if len(keys) != 1 or not all(str(v or "").strip() for v in next(iter(keys))):
+                return {"analysis_status": "unavailable", "error_code": "WORKFLOW_UNAVAILABLE",
+                        "final_response": "인증된 세션 타임라인을 이용해 주세요."}
         timeline = _build_timeline(timeline_data)
 
         # 2. Chroma 의미 검색 (인시던트 주변 컨텍스트)
@@ -423,8 +430,7 @@ def _format_incident_for_user(result: IncidentResult) -> str:
             evidence = ", ".join(f"`{item}`" for item in candidate.supporting_evidence[:3])
             lines.append(
                 f"- {candidate.description} "
-                f"(신뢰도 `{candidate.confidence:.2f}`"
-                f"{', 증거 ' + evidence if evidence else ''})"
+                f"{'(증거 ' + evidence + ')' if evidence else ''}"
             )
         lines.append("")
 

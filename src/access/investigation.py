@@ -182,7 +182,8 @@ class InvestigationRepository:
                 return False
         return True
 
-    def _visible_alert_ids(self, ctx, *, roles, scope_id=None, host_id=None, actor_id=None):
+    @staticmethod
+    def _visible_alert_ids(ctx, *, roles, scope_id=None, host_id=None, actor_id=None):
         linked = (
             select(alert_events.c.scope_id, alert_events.c.alert_id,
                    func.count().label("linked_count"))

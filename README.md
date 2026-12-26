@@ -2,9 +2,9 @@
 
 Command Watcher AI는 서버 명령어 실행 이력을 MySQL과 Chroma Vector DB에 저장하고, 자연어 질문으로 로그 조회, 이상 행동 탐지, 워크플로우 추천, 컴플라이언스 점검, 인시던트 분석을 수행하는 FastAPI 기반 분석 도구입니다.
 
-## D01/D02 운영 API (현재 구현 범위)
+## D01–D04 운영 API
 
-D01은 공통 MariaDB 10.6+에 저장된 탐지기의 마스킹 이벤트를 인증된 사용자의 범위 안에서만 조회합니다. D02는 탐지기가 발행한 경보를 같은 권한 범위에서 조회·상태 변경하고, 허용된 근거 스냅숏으로 사건을 등록합니다. `/query`의 범용 SQL/Chroma/LLM 실행은 D03 안전한 실행기가 제공되기 전까지 활성화하지 않습니다. 아래의 기존 기능 및 설치 설명은 개발·평가용 레거시 경로이며 운영 시작 절차가 아닙니다.
+D01은 공통 MariaDB 10.6+에 저장된 탐지기의 마스킹 이벤트를 인증된 사용자의 범위 안에서만 조회합니다. D02는 탐지기가 발행한 경보를 같은 권한 범위에서 조회·상태 변경하고, 허용된 근거 스냅숏으로 사건을 등록합니다. `/query`는 D03 권한 검증과 바인딩된 조회 계획을 사용합니다. 아래의 기존 기능 및 설치 설명은 개발·평가용 레거시 경로이며 운영 시작 절차가 아닙니다.
 
 - 같은 MariaDB 서버의 기존 탐지기 DB를 `DB_NAME`으로 설정합니다. Detector Alembic은 기존 DB의 테이블만 소유합니다.
 - 인증·세션·권한·감사·분석 이력은 동일 서버의 별도 `WATCHER_AUTH_DB` 스키마에 둡니다. 신규 서비스나 SSO/LLM 서버는 필요하지 않습니다.
@@ -31,23 +31,33 @@ python3 -m venv .venv
 | GET /api/v2/events | 현재 범위 내 마스킹 이벤트 목록 |
 | GET /api/v2/events/{event_id} | 범위 내 상세, 범위 밖 또는 없는 ID는 404 |
 | GET /api/v2/events/summary | 동일 권한 조건으로 전체/성공/실패/미상 집계 |
-| GET /api/v2/analyses/{analysis_id} | 소유자와 현재 권한 버전 일치 검증; 신규 분석 실행은 D03 |
-| POST /query | 인증 후 안전한 분석 실행기 미구현 시 503 |
+| GET /api/v2/analyses/{analysis_id} | 소유자와 현재 권한 버전 일치 검증; 신규 분석은 POST /api/v2/analyses |
+| POST /query | D03 분석의 A03 호환 응답 |
 | GET /api/v2/alerts | 현재 범위 내 경보 목록. status/severity/페이지 |
 | GET /api/v2/alerts/{alert_id} | 경보 상세와 근거 스냅숏. 범위 밖은 404 |
 | PATCH /api/v2/alerts/{alert_id} | If-Match 또는 expected_version 필수. 불일치 412 |
 | POST /api/v2/cases | 조사자가 허용된 경보로 사건과 불변 근거를 등록 |
 | GET /api/v2/cases, GET /api/v2/cases/{case_id} | 범위 안 사건 목록·상세 |
+| GET /api/v2/sessions/timeline | start, end 구간의 세션별 사건 타임라인 |
+| GET /api/v2/users/changes | baseline_start, baseline_end, evaluation_start, evaluation_end 구간별 계정 변화 |
 
 로그인 이후 HTTP 요청의 `Authorization: Bearer <token>` 헤더에 토큰을 전달합니다. 토큰을 브라우저 영구 저장소에 넣지 않습니다. 토큰은 DB에 SHA-256 다이제스트로만 저장하고 세션 만료 및 권한 변경을 매 조회마다 검사합니다. 기본 바인딩은 루프백(127.0.0.1:8000)이며 원격 운영에선 배포 전에 내부 TLS와 전송 보안을 구성해야 합니다. `/` 는 인증된 경보·사건 화면이며 정적 자산은 `/static`에서만 제공합니다.
 
 D01 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d01_access.py -v`. D02 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d02_investigation.py -v`. 전체 레거시 회귀 시험에는 아래 개발 의존성이 추가로 필요합니다. 실제 MariaDB 통합 시험은 같은 서버에 이름이 `watcher_d01_test_`로 시작하는 두 개의 빈 테스트 DB를 준비하고, 로컬 `.env.d01-test`에 DB_NAME, WATCHER_AUTH_DB 및 접속 정보(해당 테스트 DB만 접근 가능한 계정)를 설정한 뒤 `.venv/bin/python -m unittest discover -s tests -p test_d01_mariadb.py -v`로 실행합니다. 테스트 전용 DB가 비어 있지 않으면 작업을 중단하며 운영 DB에는 테스트를 수행하지 않습니다.
 
+### D04 세션 조사와 사용자 변화
+
+두 GET 요청 모두 시간대가 있는 ISO 8601 시각을 사용합니다. 시작 시각은 포함하고 종료 시각은 제외합니다. 기준 구간은 평가 구간 시작 전에 끝나야 하며 경계 시각이 같아도 됩니다. 선택 필터 `scope_id`, `host_id`, `actor_id`는 로그인 권한 안에서만 동작합니다.
+
+- `/api/v2/sessions/timeline?start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z`는 범위·호스트·계정·세션별로 발생 시각과 이벤트 ID 순으로 정렬합니다. 30분 이상 공백이면 분리하며 미상 세션은 한 건씩 표시합니다. `truncated`가 참이면 500건을 초과했으므로 구간을 좁혀 주세요.
+- `/api/v2/users/changes?baseline_start=2026-01-01T00:00:00Z&baseline_end=2026-01-02T00:00:00Z&evaluation_start=2026-01-02T00:00:00Z&evaluation_end=2026-01-03T00:00:00Z`는 범위와 계정별 평가 건수에서 기준 건수를 뺀 변화량을 제공합니다. 어느 한 구간이라도 3건 미만이면 `insufficient_sample`을 표시합니다. 집계는 전체 구간을 사용하고 근거는 구간별 최신 50건까지 제공합니다.
+- `new_commands`는 같은 계정의 기준 구간에 없던 마스킹 명령과 인자 조합의 실행 건수입니다. 기준 표본이 없으면 평가값은 null입니다. `anomalies`는 이벤트별 최신 C05 판정이 alert인 건수입니다. 판정 미상과 종료 코드 미상은 별도로 집계합니다. 관련 이벤트 전체에 읽기 권한이 있는 경보 ID만 공개합니다.
+
 ## 주요 기능
 
 - 자연어 로그 조회: 사용자, 명령어, 기간, IP 기준 조회와 집계
 - Chroma 의미 검색: 비슷한 운영 패턴이나 관련 로그 검색
-- 이상 행동 분석: IsolationForest와 위험 명령어 패턴 기반 사용자/세션 탐지
+- 이상 행동 분석: C05 판정과 계정별 기준·평가 구간 비교
 - 인시던트 분석: 의심 세션 타임라인, 공격 경로 단서, 근본 원인 후보 정리
 - 컴플라이언스 점검: 위험 명령어, 실패 로그, 사용자별 위반 통계 요약
 - 추천 Agent: 사용자별 명령어 사용 패턴을 기반으로 개선 워크플로우 제안
@@ -229,8 +239,8 @@ user01에게 추천할 효율적인 명령어 워크플로우를 알려줘
 요청은 먼저 RouterAgent가 의도를 분류한 뒤 전문 Agent로 전달됩니다.
 
 - `query`: 정확한 통계와 필터링은 MySQL, 의미 기반 검색은 Chroma 사용
-- `anomaly`: IsolationForest와 위험 명령어 SQL 집계를 함께 사용
-- `incident`: 의심 이벤트 중심 타임라인과 근본 원인 후보 생성
+- `anomaly`: 요청별 학습을 종료하고 인증된 D04 사용자 변화 API로 전환
+- `incident`: 인증된 D04 세션 타임라인에서 근거 확인
 - `recommendation`: 사용자별 최근 명령어, 실패 패턴, 안정적인 전역 명령어 분석
 - `compliance`: 위험 명령어와 실패 로그를 감사 관점으로 요약
 
