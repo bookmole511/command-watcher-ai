@@ -234,6 +234,10 @@ class InvestigationIndex:
         # Both stay bounded: kept by `limit` once trimming starts,
         # checked by the ANN result plus EXACT_SCAN_CAP.
         kept, checked = {}, {}
+        # Equal scores rank by (scope_id, event_id), never by ANN or
+        # snapshot order, so a tie at the limit boundary resolves the
+        # same way after an index rewrite reshuffles row order.
+        rank = lambda kv: (-kv[1], kv[0])
 
         def absorb(cands, *, trim):
             if authorize is None:
@@ -244,7 +248,7 @@ class InvestigationIndex:
                          if pair not in checked}
                 if fresh:
                     allowed = set(authorize(dict(sorted(
-                        fresh.items(), key=lambda kv: -kv[1]))))
+                        fresh.items(), key=rank))))
                     for pair in fresh:
                         checked[pair] = pair in allowed
                 for pair, score in cands.items():
@@ -252,7 +256,7 @@ class InvestigationIndex:
                         kept[pair] = max(kept.get(pair, score), score)
             # Bound candidate memory: only the best `limit` can win.
             if trim and len(kept) > limit:
-                best = sorted(kept.items(), key=lambda kv: -kv[1])[:limit]
+                best = sorted(kept.items(), key=rank)[:limit]
                 kept.clear()
                 kept.update(best)
 
@@ -306,7 +310,7 @@ class InvestigationIndex:
                     if isfinite(similarity) and similarity >= self.min_similarity:
                         page[pair] = max(page.get(pair, similarity), similarity)
                 absorb(page, trim=True)
-        return dict(sorted(kept.items(), key=lambda kv: -kv[1]))
+        return dict(sorted(kept.items(), key=rank))
 
 
 def open_index(*, create=False, directory=None):

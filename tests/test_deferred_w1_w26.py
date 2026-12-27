@@ -18,7 +18,7 @@ from sqlalchemy import insert, select, update
 
 from src.access import session_summary
 from src.access.grounding import Facts
-from src.access.schema import audit, collector_rows, events, explanations
+from src.access.schema import audit, collector_rows, events, explanations, index_deletions
 from src.agents.query_planner import choose_query_plan
 from src.llm import InferenceConfig, InternalLlamaClient, Priority, validate_generation_text
 from src.ops.offline_bundle import BundleError, build_bundle, verify_bundle
@@ -29,6 +29,7 @@ from src.tools.chroma_retriever import (
 from tests import test_d03_query_execution as d03
 from tests import test_d04_session_summary as d04
 from tests import test_d05_reports as d05
+from tests import test_e01_index as e01
 from tests import test_e03_explanations as e03
 from tests import test_f01_offline_observability as f01
 
@@ -347,6 +348,53 @@ class IndexTests(TestCase):
         self.assertEqual(list(hits), [("a", "e1"), ("a", "e3")])
         self.assertEqual(len(asked), len(set(asked)))
 
+    def test_exact_cap_boundary_at_real_values(self):
+        # Dot #65: the shipped 20,000 cap itself, not a patched-down
+        # stand-in. 20,000 filtered ids scan to completion a page at
+        # a time; 20,001 fails closed before any embedding page or
+        # authorization call (the route maps that to 503, below).
+        import src.tools.chroma_retriever as cr
+        self.assertEqual((cr.EXACT_SCAN_CAP, cr.EXACT_PAGE_SIZE), (20000, 512))
+        for count in (20000, 20001):
+            with self.subTest(count=count):
+                exact = {f"e{i:05d}": 0.9 for i in range(count)}
+                index, collection = self._scored_index({}, exact)
+                asked = []
+                def authorize(cands):
+                    asked.extend(cands)
+                    return set(cands)
+                if count > cr.EXACT_SCAN_CAP:
+                    with self.assertRaisesRegex(RuntimeError, "scan cap"):
+                        index.candidates("git", {"a"}, None, None, 6,
+                                         authorize=authorize)
+                    self.assertEqual(asked, [])
+                    page_fetches = [c for c in collection.get.call_args_list
+                                    if c.kwargs.get("ids") is not None]
+                    self.assertEqual(page_fetches, [])
+                else:
+                    hits = index.candidates("git", {"a"}, None, None, 6,
+                                            authorize=authorize)
+                    self.assertEqual(list(hits),
+                                     [("a", f"e{i:05d}") for i in range(6)])
+                    self.assertEqual(len(asked), count)
+                    self.assertEqual(len(set(asked)), count)
+
+    def test_equal_scores_rank_by_pair_not_snapshot_order(self):
+        # Dot #65: ties at the limit boundary must resolve by
+        # (scope_id, event_id) identically whatever order ANN or the
+        # exact snapshot happens to return rows in.
+        for order in (["e3", "e2", "e1"], ["e2", "e1", "e3"]):
+            with self.subTest(order=order):
+                index, _ = self._scored_index(
+                    {}, {event: 0.9 for event in order})
+                hits = index.candidates("git", {"a"}, None, None, 2,
+                                        authorize=lambda cands: set(cands))
+                self.assertEqual(list(hits), [("a", "e1"), ("a", "e2")])
+        index, _ = self._scored_index({"e3": 0.9, "e1": 0.9, "e2": 0.9}, {})
+        hits = index.candidates("git", {"a"}, None, None, 2,
+                                authorize=lambda cands: set(cands))
+        self.assertEqual(list(hits), [("a", "e1"), ("a", "e2")])
+
     def test_w12_w13_external_rewrite_and_delete_reopen(self):
         import chromadb
         from chromadb.config import Settings
@@ -379,6 +427,66 @@ class IndexTests(TestCase):
             # External deletion only: reopen recovers instead of 503.
             external.delete_collection(name=COLLECTION)
             self.assertEqual(index.candidates("삭제", {"a"}, None, None, 6), {})
+
+
+class SearchRouteExactScanTests(TestCase):
+    """Dot #65 route-level: cap 503 mapping, mid-scan revoke/delete."""
+
+    def setUp(self):
+        e01.IndexTests.setUp(self)
+        from src.access.index_worker import run
+        run(self.engine, self.index)
+        self.search = types.MethodType(e01.IndexTests.search, self)
+        # Force the exact fallback: ANN returns nothing.
+        self.collection = self.index.collection
+        self.collection.query = lambda **kw: {
+            "ids": [[]], "metadatas": [[]], "distances": [[]]}
+
+    def test_scan_cap_exceeded_is_503_unavailable(self):
+        real_get = self.collection.get
+        def get(ids=None, include=None, where=None, limit=None, offset=0):
+            if ids is None:  # snapshot past the shipped cap
+                return {"ids": [f"log_1_a_e{i}" for i in range(20001)],
+                        "metadatas": [], "embeddings": []}
+            return real_get(ids=ids, include=include, where=where,
+                            limit=limit, offset=offset)
+        self.collection.get = get
+        response = self.search()
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(response.json()["status"], "unavailable")
+        self.assertNotIn("result_count", response.json())
+
+    def _mutate_on_first_page(self, mutate):
+        real_get = self.collection.get
+        done = []
+        def get(ids=None, include=None, where=None, limit=None, offset=0):
+            if ids is not None and not done:
+                done.append(True)
+                mutate()
+            return real_get(ids=ids, include=include, where=where,
+                            limit=limit, offset=offset)
+        self.collection.get = get
+
+    def test_deletion_recorded_mid_scan_is_excluded(self):
+        def delete_first():
+            with self.engine.begin() as conn:
+                conn.execute(insert(index_deletions).values(
+                    scope_id="a", event_id="first",
+                    requested_at=datetime(2026, 3, 4)))
+        self._mutate_on_first_page(delete_first)
+        response = self.client.post(e01.URL, json={"query": "pip"})
+        self.assertEqual(response.status_code, 200, response.text)
+        ids = {i["metadata"]["event_id"] for i in response.json()["items"]}
+        self.assertNotIn("first", ids)
+        self.assertIn("today", ids)
+
+    def test_grant_revoked_mid_scan_is_denied_not_served(self):
+        self._mutate_on_first_page(lambda: self.store.revoke_grant(self.grant))
+        response = self.search(end="2026-03-02T00:00:00Z")
+        # Access changed under the scan: fail closed, never serve the
+        # pre-revocation candidate set as a normal result.
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertNotIn("items", response.json())
 
 
 def _answer(content):
