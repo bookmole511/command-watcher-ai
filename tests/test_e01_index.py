@@ -27,8 +27,9 @@ class MemoryCollection:
     def upsert(self, ids, documents, metadatas, embeddings):
         self.docs.update(zip(ids, zip(documents, metadatas)))
 
-    def get(self, ids=None, include=None, where=None):
+    def get(self, ids=None, include=None, where=None, limit=None, offset=0):
         keys = [key for key in (ids or self.docs) if key in self.docs]
+        keys = keys[offset:offset + limit] if limit is not None else keys[offset:]
         return {"ids": keys,
                 "metadatas": [self.docs[key][1] for key in keys],
                 "embeddings": [LocalEmbedder().embed_query(self.docs[key][0])

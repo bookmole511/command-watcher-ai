@@ -14,6 +14,11 @@ DIRECTORY = Path(__file__).resolve().parents[2] / "data" / "investigation_index"
 # Operators tune it in the project-local .env; invalid values fail closed.
 MIN_SIMILARITY_ENV = "WATCHER_INDEX_MIN_SIMILARITY"
 DEFAULT_MIN_SIMILARITY = 0.05
+# Dot #61: exact-fallback scan bounds. Page through the filtered set
+# and fail closed (unavailable) rather than loading it all at once or
+# silently truncating when the cap is exceeded.
+EXACT_PAGE_SIZE = 512
+EXACT_SCAN_CAP = 20000
 
 
 def configured_min_similarity(value=None):
@@ -208,20 +213,36 @@ class InvestigationIndex:
             # filter itself is exact, so re-check that filtered set with
             # exact cosine scores before declaring no result. Threshold
             # and scope checks are unchanged.
-            with self._lock:
-                exact = self.collection.get(
-                    where=where, include=["metadatas", "embeddings"])
             qnorm = sqrt(sum(x * x for x in embedding)) or 1.0
-            for key, meta, vector in zip(exact["ids"], exact["metadatas"],
-                                         exact["embeddings"], strict=True):
-                pair = (meta["scope_id"], meta["event_id"])
-                if document_id(*pair) != key or pair[0] not in scopes:
-                    continue
-                vnorm = sqrt(sum(float(x) * float(x) for x in vector)) or 1.0
-                similarity = sum(float(a) * b for a, b in
-                                 zip(vector, embedding, strict=True)) / (vnorm * qnorm)
-                if isfinite(similarity) and similarity >= self.min_similarity:
-                    hits[pair] = max(hits.get(pair, similarity), similarity)
+            scanned = offset = 0
+            while True:
+                with self._lock:
+                    exact = self.collection.get(
+                        where=where, include=["metadatas", "embeddings"],
+                        limit=EXACT_PAGE_SIZE, offset=offset)
+                ids = exact["ids"]
+                if not ids:
+                    break
+                scanned += len(ids)
+                if scanned > EXACT_SCAN_CAP:
+                    raise RuntimeError(
+                        "Exact search scan cap exceeded; narrow the window")
+                for key, meta, vector in zip(ids, exact["metadatas"],
+                                             exact["embeddings"], strict=True):
+                    pair = (meta["scope_id"], meta["event_id"])
+                    if document_id(*pair) != key or pair[0] not in scopes:
+                        continue
+                    vnorm = sqrt(sum(float(x) * float(x) for x in vector)) or 1.0
+                    similarity = sum(float(a) * b for a, b in
+                                     zip(vector, embedding, strict=True)) / (vnorm * qnorm)
+                    if isfinite(similarity) and similarity >= self.min_similarity:
+                        hits[pair] = max(hits.get(pair, similarity), similarity)
+                # Bound candidate memory: only the best `limit` can win.
+                if len(hits) > limit:
+                    hits = dict(sorted(hits.items(), key=lambda kv: -kv[1])[:limit])
+                offset += len(ids)
+                if len(ids) < EXACT_PAGE_SIZE:
+                    break
         return dict(sorted(hits.items(), key=lambda kv: -kv[1]))
 
 

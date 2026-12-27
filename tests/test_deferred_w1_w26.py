@@ -218,6 +218,39 @@ class IndexTests(TestCase):
         self.assertEqual(set(hits), {("a", "e1")})
         self.assertGreaterEqual(hits[("a", "e1")], 0.99)
 
+    def test_exact_fallback_pages_and_cap(self):
+        # Dot #61: exact fallback pages instead of one full load, and
+        # fails closed past the scan cap.
+        import src.tools.chroma_retriever as cr
+        embedder = LocalEmbedder()
+        vec = embedder.embed_query("git")
+        def page(ids):
+            return {"ids": ids,
+                    "metadatas": [{"scope_id": "a", "event_id": i[8:]} for i in ids],
+                    "embeddings": [vec] * len(ids)}
+        collection = Mock()
+        collection.query.return_value = {"ids": [[]], "metadatas": [[]],
+                                         "distances": [[]]}
+        collection.get.side_effect = [page(["log_1_a_e1", "log_1_a_e2"]),
+                                      page(["log_1_a_e3"])]
+        client = Mock(); client.get_collection.return_value = collection
+        index = InvestigationIndex(client, embedder)
+        old = cr.EXACT_PAGE_SIZE; cr.EXACT_PAGE_SIZE = 2
+        try:
+            hits = index.candidates("git", {"a"}, None, None, 6)
+        finally:
+            cr.EXACT_PAGE_SIZE = old
+        self.assertEqual(set(hits), {("a", "e1"), ("a", "e2"), ("a", "e3")})
+        self.assertEqual(collection.get.call_count, 2)
+        collection.get.side_effect = [page(["log_1_a_e1", "log_1_a_e2"])] * 3
+        old_cap = cr.EXACT_SCAN_CAP; cr.EXACT_SCAN_CAP = 3
+        cr.EXACT_PAGE_SIZE = 2
+        try:
+            with self.assertRaisesRegex(RuntimeError, "scan cap"):
+                index.candidates("git", {"a"}, None, None, 6)
+        finally:
+            cr.EXACT_SCAN_CAP = old_cap; cr.EXACT_PAGE_SIZE = old
+
     def test_w12_w13_external_rewrite_and_delete_reopen(self):
         import chromadb
         from chromadb.config import Settings

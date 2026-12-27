@@ -663,7 +663,12 @@ def load(store, index, clients, model, profile, rows, metrics, probes=None):
                     for step in ("query", "history", "aggregate", "search",
                                  "timeline", "explanation"):
                         ts = stamps.get(step, [])
-                        if ts and (max(ts)-min(ts)) < duration*0.5:
+                        # Span alone misses late-half stops: stamps are
+                        # seconds from profile start, so also require
+                        # activity in the first and last fifths.
+                        if ts and ((max(ts)-min(ts)) < duration*0.5
+                                   or min(ts) > duration*0.2
+                                   or max(ts) < duration*0.8):
                             error_types[f"analyst-{idx}:{step}:coverage_short"] += 1
                 detail[f"analyst-{idx}"] = dict(steps=steps,
                                                 coverage_seconds=coverage)
