@@ -201,7 +201,28 @@ class InvestigationIndex:
             # W11: below-threshold hits are no result, not a weak result.
             if pair[0] in scopes and similarity >= self.min_similarity:
                 hits[pair] = similarity
-        return hits
+        if len(hits) < limit:
+            # Filtered ANN recall drops as the collection grows: a narrow
+            # time window can return empty despite an exact indexed match
+            # (181 empty_result in the combined 30/s retest). The metadata
+            # filter itself is exact, so re-check that filtered set with
+            # exact cosine scores before declaring no result. Threshold
+            # and scope checks are unchanged.
+            with self._lock:
+                exact = self.collection.get(
+                    where=where, include=["metadatas", "embeddings"])
+            qnorm = sqrt(sum(x * x for x in embedding)) or 1.0
+            for key, meta, vector in zip(exact["ids"], exact["metadatas"],
+                                         exact["embeddings"], strict=True):
+                pair = (meta["scope_id"], meta["event_id"])
+                if document_id(*pair) != key or pair[0] not in scopes:
+                    continue
+                vnorm = sqrt(sum(float(x) * float(x) for x in vector)) or 1.0
+                similarity = sum(float(a) * b for a, b in
+                                 zip(vector, embedding, strict=True)) / (vnorm * qnorm)
+                if isfinite(similarity) and similarity >= self.min_similarity:
+                    hits[pair] = max(hits.get(pair, similarity), similarity)
+        return dict(sorted(hits.items(), key=lambda kv: -kv[1]))
 
 
 def open_index(*, create=False, directory=None):

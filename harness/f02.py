@@ -656,6 +656,15 @@ def load(store, index, clients, model, profile, rows, metrics, probes=None):
                 coverage = (max(span)-min(span)) if span else 0
                 if duration >= 10 and coverage < duration*0.5:
                     error_types[f"analyst-{idx}:coverage_short"] += 1
+                # Per-step span: overall coverage alone cannot detect one
+                # recurring step stopping mid-profile (Dot #59). foreign
+                # is a one-shot check and is excluded.
+                if duration >= 10:
+                    for step in ("query", "history", "aggregate", "search",
+                                 "timeline", "explanation"):
+                        ts = stamps.get(step, [])
+                        if ts and (max(ts)-min(ts)) < duration*0.5:
+                            error_types[f"analyst-{idx}:{step}:coverage_short"] += 1
                 detail[f"analyst-{idx}"] = dict(steps=steps,
                                                 coverage_seconds=coverage)
             metrics["analysts_detail"] = detail

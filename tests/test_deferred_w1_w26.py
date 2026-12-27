@@ -184,6 +184,7 @@ class IndexTests(TestCase):
                            {"scope_id": "a", "event_id": "e2"}]],
             "distances": [[0.99, 0.1]],
         }
+        collection.get.return_value = {"ids": [], "metadatas": [], "embeddings": []}
         client = Mock()
         client.get_collection.return_value = collection
         index = InvestigationIndex(client, LocalEmbedder())
@@ -196,6 +197,26 @@ class IndexTests(TestCase):
         with patch.dict("os.environ", {"WATCHER_INDEX_MIN_SIMILARITY": "9"}):
             with self.assertRaises(ValueError):
                 configured_min_similarity()
+
+    def test_ann_filter_miss_exact_fallback(self):
+        # Dot #59: filtered ANN can return empty for an indexed exact
+        # match in a narrow window; exact metadata re-check recovers it
+        # without lowering the similarity threshold.
+        embedder = LocalEmbedder()
+        collection = Mock()
+        collection.query.return_value = {"ids": [[]], "metadatas": [[]],
+                                         "distances": [[]]}
+        collection.get.return_value = {
+            "ids": ["log_1_a_e1"],
+            "metadatas": [{"scope_id": "a", "event_id": "e1"}],
+            "embeddings": [embedder.embed_query("git")],
+        }
+        client = Mock()
+        client.get_collection.return_value = collection
+        index = InvestigationIndex(client, embedder)
+        hits = index.candidates("git", {"a"}, None, None, 6)
+        self.assertEqual(set(hits), {("a", "e1")})
+        self.assertGreaterEqual(hits[("a", "e1")], 0.99)
 
     def test_w12_w13_external_rewrite_and_delete_reopen(self):
         import chromadb
