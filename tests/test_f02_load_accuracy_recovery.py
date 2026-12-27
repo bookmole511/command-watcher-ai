@@ -225,6 +225,29 @@ class F02Tests(TestCase):
         with self.assertRaises(ValueError):
             f02.compare(new, dict(old, dataset="b"))
 
+    def test_coverage_middle_gap(self):
+        # Dot #63: activity only near the start and end passes span
+        # and first/last-fifth checks but must fail the middle-gap
+        # check; steady activity passes; short profiles are exempt.
+        steps = ("query", "history", "aggregate", "search",
+                 "timeline", "explanation")
+        steady = {step: [float(t) for t in range(0, 301, 30)]
+                  for step in steps}
+        self.assertEqual(f02.coverage_short_steps(steady, 300), [])
+        gapped = dict(steady)
+        gapped["search"] = [0.0, 30.0, 270.0, 300.0]
+        self.assertEqual(f02.coverage_short_steps(gapped, 300), ["search"])
+        # Gap exactly one fifth is allowed; just over is not.
+        edge = dict(steady)
+        edge["query"] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0]
+        self.assertEqual(f02.coverage_short_steps(edge, 300), [])
+        edge["query"] = [0.0, 61.0, 122.0, 183.0, 244.0, 300.0]
+        self.assertEqual(f02.coverage_short_steps(edge, 300), ["query"])
+        self.assertEqual(f02.coverage_short_steps(gapped, 5), [])
+        # The one-shot foreign check never counts as coverage.
+        foreign_only = {"foreign": [0.0]}
+        self.assertEqual(f02.coverage_short_steps(foreign_only, 300), [])
+
     def test_clock(self):
         self.assertEqual(f02.timing(None)["rto_seconds"], "not_measured")
         stamps = ["2026-02-01T"+t+":00Z" for t in ("10:00","10:15","14:15")]

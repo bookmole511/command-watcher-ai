@@ -14,9 +14,14 @@ DIRECTORY = Path(__file__).resolve().parents[2] / "data" / "investigation_index"
 # Operators tune it in the project-local .env; invalid values fail closed.
 MIN_SIMILARITY_ENV = "WATCHER_INDEX_MIN_SIMILARITY"
 DEFAULT_MIN_SIMILARITY = 0.05
-# Dot #61: exact-fallback scan bounds. Page through the filtered set
-# and fail closed (unavailable) rather than loading it all at once or
-# silently truncating when the cap is exceeded.
+# Dot #61: exact-fallback scan bounds. Snapshot the filtered ids
+# (bounded by the cap), fetch embeddings a page at a time, and fail
+# closed (unavailable) rather than loading it all at once or silently
+# truncating when the cap is exceeded. Id-snapshot paging also keeps
+# concurrent index writes from shifting offsets: a row deleted after
+# the snapshot is simply absent, a row inserted after it is not
+# half-seen, and no row is skipped or returned twice because another
+# row moved across a page boundary.
 EXACT_PAGE_SIZE = 512
 EXACT_SCAN_CAP = 20000
 
@@ -173,7 +178,21 @@ class InvestigationIndex:
             self._refresh_if_changed()
             return self.collection.count()
 
-    def candidates(self, query, scopes, start, end, limit):
+    def candidates(self, query, scopes, start, end, limit, authorize=None):
+        """Ranked (scope_id, event_id) -> similarity candidates.
+
+        Candidate metadata is never an authorization (Dot #63): when
+        ``authorize`` is given it maps a candidate dict to the subset
+        of pairs SQL reauthorization allows, and only those count
+        toward ``limit``. The exact scan then backfills past
+        unauthorized high scorers until ``limit`` authorized results
+        are held or the filtered set is exhausted, so six unauthorized
+        hits cannot crowd out an authorized seventh. Kept results
+        stay bounded by ``limit`` (plus one exact page in flight);
+        the similarity threshold and scope checks are unchanged.
+        Without ``authorize`` the historical behaviour is kept and
+        the caller must reauthorize (and may see fewer than limit).
+        """
         terms = [{"scope_id": {"$in": sorted(scopes)}}]
         for value, op in ((start, "$gte"), (end, "$lt")):
             if value is not None:
@@ -206,44 +225,88 @@ class InvestigationIndex:
             # W11: below-threshold hits are no result, not a weak result.
             if pair[0] in scopes and similarity >= self.min_similarity:
                 hits[pair] = similarity
-        if len(hits) < limit:
+        # Dot #63: trimming to `limit` before SQL reauthorization let
+        # unauthorized high scorers crowd out authorized results.
+        # `kept` therefore holds only reauthorized pairs when an
+        # authorize callback is supplied (all pairs otherwise), and
+        # `checked` remembers each verdict so a pair seen again in
+        # the exact scan is neither re-asked nor double-counted.
+        # Both stay bounded: kept by `limit` once trimming starts,
+        # checked by the ANN result plus EXACT_SCAN_CAP.
+        kept, checked = {}, {}
+
+        def absorb(cands, *, trim):
+            if authorize is None:
+                for pair, score in cands.items():
+                    kept[pair] = max(kept.get(pair, score), score)
+            else:
+                fresh = {pair: score for pair, score in cands.items()
+                         if pair not in checked}
+                if fresh:
+                    allowed = set(authorize(dict(sorted(
+                        fresh.items(), key=lambda kv: -kv[1]))))
+                    for pair in fresh:
+                        checked[pair] = pair in allowed
+                for pair, score in cands.items():
+                    if checked.get(pair):
+                        kept[pair] = max(kept.get(pair, score), score)
+            # Bound candidate memory: only the best `limit` can win.
+            if trim and len(kept) > limit:
+                best = sorted(kept.items(), key=lambda kv: -kv[1])[:limit]
+                kept.clear()
+                kept.update(best)
+
+        absorb(hits, trim=authorize is not None)
+        if len(kept) < limit:
             # Filtered ANN recall drops as the collection grows: a narrow
             # time window can return empty despite an exact indexed match
-            # (181 empty_result in the combined 30/s retest). The metadata
-            # filter itself is exact, so re-check that filtered set with
-            # exact cosine scores before declaring no result. Threshold
-            # and scope checks are unchanged.
+            # (181 empty_result in the combined 30/s retest), and ANN
+            # hits may all fail reauthorization while authorized rows
+            # rank below them. The metadata filter itself is exact, so
+            # re-check that filtered set with exact cosine scores,
+            # backfilling authorized results, before declaring no
+            # result. Threshold and scope checks are unchanged.
             qnorm = sqrt(sum(x * x for x in embedding)) or 1.0
-            scanned = offset = 0
-            while True:
+            with self._lock:
+                snapshot = self.collection.get(
+                    where=where, include=[], limit=EXACT_SCAN_CAP + 1)
+            ids = snapshot["ids"]
+            if len(ids) > EXACT_SCAN_CAP:
+                raise RuntimeError(
+                    "Exact search scan cap exceeded; narrow the window")
+            # Dedupe the snapshot: a concurrent rewrite must not make
+            # one row occupy two slots or be authorized twice.
+            unique = list(dict.fromkeys(ids))
+            for offset in range(0, len(unique), EXACT_PAGE_SIZE):
                 with self._lock:
                     exact = self.collection.get(
-                        where=where, include=["metadatas", "embeddings"],
-                        limit=EXACT_PAGE_SIZE, offset=offset)
-                ids = exact["ids"]
-                if not ids:
-                    break
-                scanned += len(ids)
-                if scanned > EXACT_SCAN_CAP:
-                    raise RuntimeError(
-                        "Exact search scan cap exceeded; narrow the window")
-                for key, meta, vector in zip(ids, exact["metadatas"],
+                        ids=unique[offset:offset + EXACT_PAGE_SIZE],
+                        include=["metadatas", "embeddings"])
+                page = {}
+                for key, meta, vector in zip(exact["ids"], exact["metadatas"],
                                              exact["embeddings"], strict=True):
                     pair = (meta["scope_id"], meta["event_id"])
                     if document_id(*pair) != key or pair[0] not in scopes:
+                        continue
+                    # Fetching by id bypasses the metadata filter, so
+                    # re-apply the time window here; a row without a
+                    # usable timestamp cannot prove it is in window.
+                    stamp = meta.get("occurred_at_ts")
+                    if start is not None and not (
+                            isinstance(stamp, (int, float))
+                            and stamp >= start.timestamp()):
+                        continue
+                    if end is not None and not (
+                            isinstance(stamp, (int, float))
+                            and stamp < end.timestamp()):
                         continue
                     vnorm = sqrt(sum(float(x) * float(x) for x in vector)) or 1.0
                     similarity = sum(float(a) * b for a, b in
                                      zip(vector, embedding, strict=True)) / (vnorm * qnorm)
                     if isfinite(similarity) and similarity >= self.min_similarity:
-                        hits[pair] = max(hits.get(pair, similarity), similarity)
-                # Bound candidate memory: only the best `limit` can win.
-                if len(hits) > limit:
-                    hits = dict(sorted(hits.items(), key=lambda kv: -kv[1])[:limit])
-                offset += len(ids)
-                if len(ids) < EXACT_PAGE_SIZE:
-                    break
-        return dict(sorted(hits.items(), key=lambda kv: -kv[1]))
+                        page[pair] = max(page.get(pair, similarity), similarity)
+                absorb(page, trim=True)
+        return dict(sorted(kept.items(), key=lambda kv: -kv[1]))
 
 
 def open_index(*, create=False, directory=None):

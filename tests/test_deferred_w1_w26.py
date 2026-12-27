@@ -219,8 +219,8 @@ class IndexTests(TestCase):
         self.assertGreaterEqual(hits[("a", "e1")], 0.99)
 
     def test_exact_fallback_pages_and_cap(self):
-        # Dot #61: exact fallback pages instead of one full load, and
-        # fails closed past the scan cap.
+        # Dot #61/#63: exact fallback snapshots filtered ids, fetches
+        # embeddings a page at a time, and fails closed past the cap.
         import src.tools.chroma_retriever as cr
         embedder = LocalEmbedder()
         vec = embedder.embed_query("git")
@@ -231,8 +231,11 @@ class IndexTests(TestCase):
         collection = Mock()
         collection.query.return_value = {"ids": [[]], "metadatas": [[]],
                                          "distances": [[]]}
-        collection.get.side_effect = [page(["log_1_a_e1", "log_1_a_e2"]),
-                                      page(["log_1_a_e3"])]
+        def get(ids=None, include=None, where=None, limit=None):
+            if ids is None:  # id snapshot of the filtered set
+                return {"ids": ["log_1_a_e1", "log_1_a_e2", "log_1_a_e3"]}
+            return page(ids)
+        collection.get.side_effect = get
         client = Mock(); client.get_collection.return_value = collection
         index = InvestigationIndex(client, embedder)
         old = cr.EXACT_PAGE_SIZE; cr.EXACT_PAGE_SIZE = 2
@@ -241,15 +244,108 @@ class IndexTests(TestCase):
         finally:
             cr.EXACT_PAGE_SIZE = old
         self.assertEqual(set(hits), {("a", "e1"), ("a", "e2"), ("a", "e3")})
-        self.assertEqual(collection.get.call_count, 2)
-        collection.get.side_effect = [page(["log_1_a_e1", "log_1_a_e2"])] * 3
+        # One snapshot call plus two embedding pages of at most 2 ids.
+        self.assertEqual(collection.get.call_count, 3)
+        fetched = [c.kwargs["ids"] for c in collection.get.call_args_list
+                   if c.kwargs.get("ids") is not None]
+        self.assertEqual(fetched, [["log_1_a_e1", "log_1_a_e2"], ["log_1_a_e3"]])
+        collection.get.side_effect = lambda **kw: {
+            "ids": [f"log_1_a_e{i}" for i in range(4)]}
         old_cap = cr.EXACT_SCAN_CAP; cr.EXACT_SCAN_CAP = 3
-        cr.EXACT_PAGE_SIZE = 2
         try:
             with self.assertRaisesRegex(RuntimeError, "scan cap"):
                 index.candidates("git", {"a"}, None, None, 6)
         finally:
-            cr.EXACT_SCAN_CAP = old_cap; cr.EXACT_PAGE_SIZE = old
+            cr.EXACT_SCAN_CAP = old_cap
+
+    def _scored_index(self, ann, exact):
+        # ann/exact: event_id -> similarity, query embedding is [1, 0].
+        from math import sqrt
+        embedder = Mock()
+        embedder.embed_query.return_value = [1.0, 0.0]
+        collection = Mock()
+        collection.query.return_value = {
+            "ids": [[f"log_1_a_{e}" for e in ann]],
+            "metadatas": [[{"scope_id": "a", "event_id": e} for e in ann]],
+            "distances": [[1.0 - s for s in ann.values()]],
+        }
+        def get(ids=None, include=None, where=None, limit=None):
+            if ids is None:
+                return {"ids": [f"log_1_a_{e}" for e in exact]}
+            return {"ids": ids,
+                    "metadatas": [{"scope_id": "a", "event_id": i[8:]}
+                                  for i in ids],
+                    "embeddings": [[exact[i[8:]],
+                                    sqrt(max(0.0, 1 - exact[i[8:]] ** 2))]
+                                   for i in ids]}
+        collection.get.side_effect = get
+        client = Mock(); client.get_collection.return_value = collection
+        return InvestigationIndex(client, embedder), collection
+
+    def test_exact_backfill_past_unauthorized(self):
+        # Dot #63: top 6 all fail SQL reauthorization, the 7th is
+        # allowed; top_k=6 must still return it, and further allowed
+        # rows backfill up to the limit without exceeding it. A
+        # below-threshold allowed row stays excluded.
+        ann = {f"u{i}": 0.99 - i * 0.01 for i in range(6)}
+        exact = dict(ann)
+        exact.update({f"a{i}": 0.90 - i * 0.01 for i in range(8)})
+        exact["low"] = 0.01
+        index, _ = self._scored_index(ann, exact)
+        asked = []
+        def authorize(cands):
+            asked.extend(cands)
+            return {pair for pair in cands if pair[1].startswith("a")}
+        hits = index.candidates("git", {"a"}, None, None, 6,
+                                authorize=authorize)
+        self.assertEqual(list(hits), [("a", f"a{i}") for i in range(6)])
+        # Each pair is reauthorized at most once across ANN + exact.
+        self.assertEqual(len(asked), len(set(asked)))
+        # Seventh-only case from the review: exactly one result.
+        exact7 = dict(ann); exact7["a0"] = 0.90
+        index, _ = self._scored_index(ann, exact7)
+        hits = index.candidates("git", {"a"}, None, None, 6,
+                                authorize=authorize)
+        self.assertEqual(list(hits), [("a", "a0")])
+
+    def test_exact_snapshot_survives_index_mutation(self):
+        # Dot #63: rows deleted/inserted/duplicated while the exact
+        # scan pages must not skip or double-count snapshot rows
+        # (offset paging skipped e3 when e2 vanished mid-scan).
+        import src.tools.chroma_retriever as cr
+        index, collection = self._scored_index(
+            {}, {"e1": 0.9, "e2": 0.8, "e3": 0.7})
+        live = {"log_1_a_e1": 0.9, "log_1_a_e2": 0.8, "log_1_a_e3": 0.7}
+        def get(ids=None, include=None, where=None, limit=None):
+            if ids is None:
+                # Duplicate in the snapshot must be deduped.
+                return {"ids": ["log_1_a_e1", "log_1_a_e2",
+                                "log_1_a_e3", "log_1_a_e3"]}
+            # e2 deleted and e4 inserted after the snapshot.
+            live.pop("log_1_a_e2", None)
+            live["log_1_a_e4"] = 0.95
+            from math import sqrt
+            present = [i for i in ids if i in live]
+            return {"ids": present,
+                    "metadatas": [{"scope_id": "a", "event_id": i[8:]}
+                                  for i in present],
+                    "embeddings": [[live[i], sqrt(1 - live[i] ** 2)]
+                                   for i in present]}
+        collection.get.side_effect = get
+        asked = []
+        def authorize(cands):
+            asked.extend(cands)
+            return set(cands)
+        old = cr.EXACT_PAGE_SIZE; cr.EXACT_PAGE_SIZE = 2
+        try:
+            hits = index.candidates("git", {"a"}, None, None, 6,
+                                    authorize=authorize)
+        finally:
+            cr.EXACT_PAGE_SIZE = old
+        # e2 absent (deleted), e4 not half-seen (inserted after the
+        # snapshot), e3 neither skipped nor duplicated.
+        self.assertEqual(list(hits), [("a", "e1"), ("a", "e3")])
+        self.assertEqual(len(asked), len(set(asked)))
 
     def test_w12_w13_external_rewrite_and_delete_reopen(self):
         import chromadb

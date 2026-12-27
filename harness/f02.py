@@ -88,6 +88,31 @@ def timing(instants):
     return dict(rpo_seconds=(failed-last).total_seconds(), rto_seconds=(resumed-failed).total_seconds())
 
 
+def coverage_short_steps(stamps, duration):
+    """Recurring analyst steps whose activity does not cover the profile.
+
+    Stamps are seconds from profile start. A step must span at least
+    half the profile, appear in the first and last fifths, and never
+    fall silent for more than a fifth in between (Dot #63): span and
+    first/last checks alone miss a long mid-profile gap where the
+    step ran only near the start and the end. The one-shot foreign
+    check is excluded. Short profiles are exempt, as before.
+    """
+    if duration < 10:
+        return []
+    short = []
+    for step in ("query", "history", "aggregate", "search",
+                 "timeline", "explanation"):
+        ts = sorted(stamps.get(step, []))
+        if ts and ((ts[-1] - ts[0]) < duration * 0.5
+                   or ts[0] > duration * 0.2
+                   or ts[-1] < duration * 0.8
+                   or any(b - a > duration * 0.2
+                          for a, b in zip(ts, ts[1:]))):
+            short.append(step)
+    return short
+
+
 def target(engine, confirmation):
     auth = engine.get_execution_options()["schema_translate_map"][AUTH_SCHEMA]
     db = engine.url.database
@@ -254,7 +279,7 @@ def search_negative_tests(store, clients, model, probes):
         counts["forbidden"] += 1
 
     class BrokenIndex:
-        def candidates(self, *args):
+        def candidates(self, *args, **kwargs):
             raise RuntimeError("simulated index failure")
 
     broken_app = create_app(store, investigation_index=BrokenIndex(),
@@ -656,20 +681,12 @@ def load(store, index, clients, model, profile, rows, metrics, probes=None):
                 coverage = (max(span)-min(span)) if span else 0
                 if duration >= 10 and coverage < duration*0.5:
                     error_types[f"analyst-{idx}:coverage_short"] += 1
-                # Per-step span: overall coverage alone cannot detect one
-                # recurring step stopping mid-profile (Dot #59). foreign
-                # is a one-shot check and is excluded.
-                if duration >= 10:
-                    for step in ("query", "history", "aggregate", "search",
-                                 "timeline", "explanation"):
-                        ts = stamps.get(step, [])
-                        # Span alone misses late-half stops: stamps are
-                        # seconds from profile start, so also require
-                        # activity in the first and last fifths.
-                        if ts and ((max(ts)-min(ts)) < duration*0.5
-                                   or min(ts) > duration*0.2
-                                   or max(ts) < duration*0.8):
-                            error_types[f"analyst-{idx}:{step}:coverage_short"] += 1
+                # Per-step coverage: overall coverage alone cannot
+                # detect one recurring step stopping mid-profile
+                # (Dot #59), and span/first/last-fifth checks alone
+                # miss a long mid-profile silence (Dot #63).
+                for step in coverage_short_steps(stamps, duration):
+                    error_types[f"analyst-{idx}:{step}:coverage_short"] += 1
                 detail[f"analyst-{idx}"] = dict(steps=steps,
                                                 coverage_seconds=coverage)
             metrics["analysts_detail"] = detail
