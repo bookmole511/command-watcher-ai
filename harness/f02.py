@@ -397,7 +397,8 @@ def load(store, index, clients, model, profile, rows, metrics, probes=None):
         samples = defaultdict(list)
         errors = defaultdict(int)
         error_types = defaultdict(int)
-        observations.append((samples, errors, error_types))
+        stamps = defaultdict(list)
+        observations.append((i, samples, errors, error_types, stamps))
 
         def record(name, exc):
             errors[name] += 1
@@ -419,6 +420,7 @@ def load(store, index, clients, model, profile, rows, metrics, probes=None):
                 return response.json()
             finally:
                 samples[name].append(1000*(time.monotonic()-t))
+                stamps[name].append(t-start)
 
         def attempt(name, fn):
             try:
@@ -630,13 +632,33 @@ def load(store, index, clients, model, profile, rows, metrics, probes=None):
             for job in jobs.values():
                 if not job.cancelled():
                     job.exception()
-            for s, e, kinds in observations:
+            detail = {}
+            for idx, s, e, kinds, stamps in observations:
                 for key in s:
                     samples[key].extend(s[key])
                 for key in e:
                     errors[key] += e[key]
                 for key in kinds:
                     error_types[key] += kinds[key]
+                # Per-analyst type/coverage validation: aggregate counts
+                # alone cannot detect one analyst silently missing a
+                # step or stopping early.
+                steps = {}
+                for step in ("query", "foreign", "history", "aggregate",
+                             "search", "timeline", "explanation"):
+                    ts = stamps.get(step, [])
+                    steps[step] = dict(count=len(ts),
+                                       first=ts[0] if ts else NA,
+                                       last=ts[-1] if ts else NA)
+                    if not ts:
+                        error_types[f"analyst-{idx}:{step}:not_attempted"] += 1
+                span = [v for ts in stamps.values() for v in ts]
+                coverage = (max(span)-min(span)) if span else 0
+                if duration >= 10 and coverage < duration*0.5:
+                    error_types[f"analyst-{idx}:coverage_short"] += 1
+                detail[f"analyst-{idx}"] = dict(steps=steps,
+                                                coverage_seconds=coverage)
+            metrics["analysts_detail"] = detail
             elapsed = (end or time.monotonic())-start
             metrics.update(requests={k: dict(stats(v, elapsed), errors=errors[k])
                                      for k, v in samples.items()})
