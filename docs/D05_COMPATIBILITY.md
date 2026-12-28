@@ -13,7 +13,7 @@
 | structured_response.analysis_id | analysis_id | GET /api/v2/analyses/{id}로 저장 시점 결과를 읽는다. |
 | execution_time, tool_results | 공개 집계와 근거 ID | 처리 시간은 호환용 초 단위다. 도구 원본과 SQL은 반환하지 않는다. |
 | success, status, compliance_score | status, score, compliance.compliance_score | complete만 확정 점수를 허용한다. empty는 점수 없이 반환한다. |
-| structured_response.needs_confirmation | clarification_needed | 지원하지 않는 조건은 확인 후 다시 요청한다. |
+| structured_response.needs_confirmation | clarification_needed | 지원하지 않는 조건은 확인 후 다시 요청한다. ASCII 입력도 503이 아니라 같은 clarification 응답이며, 구형 최상위 `success=false`, `status=clarification_needed`로 본문과 일치한다(HTTP 200). |
 | HTTP 401, 403 | 동일 | 세션 만료 또는 읽기 권한 부족. 타 소유자, 권한 버전이나 범위 변경, 없는 ID는 상세 조회 시 404다. |
 | HTTP 503, success=false | HTTP 503, unavailable, score=null | 장애와 수집 공백은 정상 완료로 처리하지 않는다. 저장 가능하면 불완전한 결과도 기록한다. GET의 200은 기록 조회 성공만 의미한다. |
 
@@ -24,6 +24,10 @@ Detector 006과 collector_rows 읽기 권한이 필요하다. 대상 이벤트�
 보이는 수집기별 1부터 기간 종료 전 최고 번호까지 재전송은 한 번만 세고 heartbeat는 최고 번호에만 반영한다.
 기간 내 발견된 공백은 이후 복구되어도 해당 기간 감사에서 보수적으로 판정을 보류한다.
 충돌, 격리, 대장 보존 기간 부족, 번호 없는 자료도 판정을 보류한다.
+다만 구간 종료 이후에 수신된 수집 행은 늦은 배달일 뿐 그 자체로 공백이 아니며, 구간 최고 순번보다
+높은 순번의 누락·오류는 이후 구간의 문제로 보아 해당 구간을 공백으로 만들지 않는다.
+추천도 수집 공백 중에는 complete가 아니라 unavailable(`collection_gap`)을 반환한다.
+격리(quarantined) 이벤트는 감사·추천 합계에서 제외하고 `quarantined_events`로 별도 표시한다.
 
 성공률은 종료 코드 0인 수를 종료 코드가 알려진 수로 나눈다. 성공 2건, 실패 1건, 미상 1건이면
 66.7%이고 미상은 1건이다. 분모가 0이면 null이다. 추천 목록은 허용 명령 이름만 사용하며 인자는 제외한다.

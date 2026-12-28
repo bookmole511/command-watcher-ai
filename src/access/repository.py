@@ -150,6 +150,25 @@ class ScopedRepository:
 
         def run(conn, ctx):
             from src.graph.workflow import ReportPlan
+            if getattr(plan, "user_name", None):
+                # W2: an actor that exists only outside the caller's scope
+                # is recorded as a denied lookup in the audit ledger. The
+                # response stays identical to a nonexistent actor; the
+                # unscoped existence check yields only this boolean and
+                # never returns out-of-scope data to the caller.
+                c = events.c
+                scoped = select(c.actor_id).where(
+                    event_predicate(ctx), c.actor_name == plan.user_name)
+                anywhere = select(c.actor_id).where(c.actor_name == plan.user_name)
+                if plan.host_id:
+                    scoped = scoped.where(c.host_id == plan.host_id)
+                    anywhere = anywhere.where(c.host_id == plan.host_id)
+                if conn.execute(scoped.limit(1)).first() is None and \
+                        conn.execute(anywhere.limit(1)).first() is not None:
+                    self._store.audit(
+                        conn, operation="analyses.execute", outcome="denied",
+                        reason="actor_out_of_scope", request_id=self._request_id,
+                        user_id=self._identity.user_id)
             output = execute_plan(conn, ctx, plan)
             if output is None:
                 return None

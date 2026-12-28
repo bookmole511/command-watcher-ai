@@ -155,6 +155,11 @@ class FakeLlama:
     async def health(self): return self.healthy
 
 
+class FakeIndex:
+    """Usable vector index stand-in (W23: existence alone is not ready)."""
+    def count(self): return 0
+
+
 class StartupAndMetricsTests(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite://", poolclass=StaticPool,
@@ -167,7 +172,7 @@ class StartupAndMetricsTests(unittest.TestCase):
         self.addCleanup(self.engine.dispose)
 
     def test_startup_order_and_llama_degraded_only_optional(self):
-        app = create_app(self.store, investigation_index=object(),
+        app = create_app(self.store, investigation_index=FakeIndex(),
                          inference_client=FakeLlama(False))
         with TestClient(app, raise_server_exceptions=False) as client:
             self.assertEqual(app.state.startup_order, STARTUP_ORDER)
@@ -180,7 +185,7 @@ class StartupAndMetricsTests(unittest.TestCase):
             self.assertEqual(client.get("/health/llm").status_code, 503)
 
     def test_disabled_optional_and_db_failure_gates_later_stages(self):
-        app = create_app(self.store, investigation_index=object(),
+        app = create_app(self.store, investigation_index=FakeIndex(),
                          inference_client=FakeLlama(True))
         app.state.inference = None
         statuses = asyncio.run(run_startup_sequence(app))
@@ -188,12 +193,14 @@ class StartupAndMetricsTests(unittest.TestCase):
 
         broken = create_engine("sqlite:////nonexistent-dir-xyz/db.sqlite")
         store = AccessStore(broken, clock=lambda: NOW)
-        app2 = create_app(store, investigation_index=object(),
+        app2 = create_app(store, investigation_index=FakeIndex(),
                           inference_client=FakeLlama(True))
         statuses2 = asyncio.run(run_startup_sequence(app2))
         self.assertEqual(statuses2["database"].status, "not_ready")
-        self.assertNotEqual(statuses2["api"].status, "ready")
-        self.assertEqual(statuses2["api"].reason, "database_not_ready")
+        # W26: later checks are skipped, not run and not ready.
+        for name in ("vector", "detection", "api"):
+            self.assertEqual(statuses2[name].status, "skipped", name)
+            self.assertEqual(statuses2[name].reason, "database_not_ready")
         broken.dispose()
 
     def test_missing_model_and_static_assets(self):
@@ -246,7 +253,7 @@ class StartupAndMetricsTests(unittest.TestCase):
         analyst = self.store.create_user("analyst", PASSWORD)
         self.store.grant(admin, scope_id="a", host_id=None, actor_id=None, role="admin")
         self.store.grant(analyst, scope_id="a", host_id=None, actor_id=None, role="analyst")
-        app = create_app(self.store, investigation_index=object(),
+        app = create_app(self.store, investigation_index=FakeIndex(),
                          inference_client=FakeLlama(True))
         with TestClient(app, raise_server_exceptions=False) as client:
             for path in ("/api/v2/ops/metrics", "/api/v2/ops/metrics/prometheus",

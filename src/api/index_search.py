@@ -31,20 +31,33 @@ class Search(BaseModel):
 
 
 class SearchRepository(ScopedRepository):
+    def _allowed(self, conn, ctx, body, candidates):
+        e = events.c
+        stmt = select(e.scope_id, e.host_id, e.actor_id, e.event_id, e.occurred_at,
+                      e.command_redacted).where(
+            event_predicate(ctx), ~recorded(index_deletions),
+            tuple_(e.scope_id, e.event_id).in_(list(candidates)))
+        if body.scope_id:
+            stmt = stmt.where(e.scope_id == body.scope_id)
+        if body.start:
+            stmt = stmt.where(e.occurred_at >= body.start.astimezone(timezone.utc).replace(tzinfo=None))
+        if body.end:
+            stmt = stmt.where(e.occurred_at < body.end.astimezone(timezone.utc).replace(tzinfo=None))
+        return {(r.scope_id, r.event_id): document(r) for r in conn.execute(stmt)}
+
+    def allowed_keys(self, body, candidates):
+        """SQL reauthorization verdicts for candidate backfill (Dot #63).
+
+        Only the allowed (scope_id, event_id) pairs are returned; the
+        final items are still built by authorized() below, which
+        re-checks every pair again before anything is exposed.
+        """
+        return self._run("investigations.search",
+                         lambda conn, ctx: set(self._allowed(conn, ctx, body, candidates)))
+
     def authorized(self, body, candidates):
         def read(conn, ctx):
-            e = events.c
-            stmt = select(e.scope_id, e.host_id, e.actor_id, e.event_id, e.occurred_at,
-                          e.command_redacted).where(
-                event_predicate(ctx), ~recorded(index_deletions),
-                tuple_(e.scope_id, e.event_id).in_(list(candidates)))
-            if body.scope_id:
-                stmt = stmt.where(e.scope_id == body.scope_id)
-            if body.start:
-                stmt = stmt.where(e.occurred_at >= body.start.astimezone(timezone.utc).replace(tzinfo=None))
-            if body.end:
-                stmt = stmt.where(e.occurred_at < body.end.astimezone(timezone.utc).replace(tzinfo=None))
-            allowed = {(r.scope_id, r.event_id): document(r) for r in conn.execute(stmt)}
+            allowed = self._allowed(conn, ctx, body, candidates)
             return [dict(content=allowed[key][0], metadata=allowed[key][1], similarity_score=score)
                     for key, score in candidates.items() if key in allowed][:body.top_k]
         return self._run("investigations.search", read)
@@ -69,7 +82,12 @@ def install_search(app, index):
                 if app.state.investigation_index is None:
                     app.state.investigation_index = open_index()
                 adapter = app.state.investigation_index
-            candidates = adapter.candidates(body.query, scopes, body.start, body.end, body.top_k)
+            # Dot #63: let the index backfill with reauthorized
+            # candidates instead of trimming to top_k before the SQL
+            # check, which let unauthorized hits crowd out results.
+            candidates = adapter.candidates(
+                body.query, scopes, body.start, body.end, body.top_k,
+                authorize=lambda cands: repo.allowed_keys(body, cands))
             items = repo.authorized(body, candidates)
             after = repo.context()
             if (before.access_version, before.digest) != (after.access_version, after.digest):

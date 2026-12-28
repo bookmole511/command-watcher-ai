@@ -146,8 +146,10 @@ def create_investigation_router():
                          scope_id: str | None = Query(None, min_length=1, max_length=128),
                          host_id: str | None = Query(None, min_length=1, max_length=128),
                          actor_id: str | None = Query(None, min_length=1, max_length=64),
+                         cursor: str | None = Query(None, max_length=2048),
                          repo: SessionRepository = Depends(_session_reader)):
-        return repo.report((scope_id, host_id, actor_id), evaluation=_range(start, end))
+        return repo.report((scope_id, host_id, actor_id),
+                           evaluation=_range(start, end), cursor=cursor)
 
     @router.get("/users/changes")
     def user_changes(baseline_start: datetime, baseline_end: datetime,
@@ -155,12 +157,14 @@ def create_investigation_router():
                      scope_id: str | None = Query(None, min_length=1, max_length=128),
                      host_id: str | None = Query(None, min_length=1, max_length=128),
                      actor_id: str | None = Query(None, min_length=1, max_length=64),
+                     cursor: str | None = Query(None, max_length=2048),
                      repo: SessionRepository = Depends(_session_reader)):
         baseline = _range(baseline_start, baseline_end)
         evaluation = _range(evaluation_start, evaluation_end)
         if baseline[1] > evaluation[0]:
             raise AccessFailure("INVALID_REQUEST", 422)
-        return repo.report((scope_id, host_id, actor_id), baseline=baseline, evaluation=evaluation)
+        return repo.report((scope_id, host_id, actor_id), baseline=baseline,
+                           evaluation=evaluation, cursor=cursor)
 
     @router.get("/alerts")
     def alert_list(request: Request,

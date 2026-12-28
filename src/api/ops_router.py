@@ -14,7 +14,8 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from src.api.access import AccessFailure
 from src.api.access_router import principal_for
-from src.ops.observability import STARTUP_ORDER, collect_metrics, render_prometheus
+from src.ops.observability import (STARTUP_ORDER, collect_metrics,
+                                   refresh_components, render_prometheus)
 
 
 def _require_admin(request: Request):
@@ -28,7 +29,9 @@ def _require_admin(request: Request):
 def _snapshot(request: Request):
     store = _require_admin(request)
     engine = getattr(store, "engine", None)
-    statuses = getattr(request.app.state, "startup_components", None)
+    # W22: dashboard/metrics recompute component status per request
+    # instead of serving the startup snapshot forever.
+    statuses = refresh_components(request.app, engine)
     return collect_metrics(engine), statuses
 
 

@@ -29,6 +29,7 @@ class ComplianceResult(BaseModel):
     analysis_status: str = "complete"
     score: float | None = None
     total_events: int | None = None
+    quarantined_events: int | None = None
     matched_events: int | None = None
     rule_hit_count: int | None = None
     highest_severity: str | None = None
@@ -60,6 +61,8 @@ def compliance_report(plan, stats, hits, collection):
                f"전체 {total}건 중 {matched}건에 규칙 {len(hits)}회 적중")
     report = dict(compliance_score=score, score=score, analysis_status=status,
                   total_events=total, matched_events=matched, summary=summary,
+                  quarantined_events=(stats.get("quarantined_events")
+                                      if stats is not None else None),
                   analysis_period_days=plan.days, report_markdown="## 감사 결과\n" + summary,
                   timestamp=datetime.now(timezone.utc).isoformat(), summary_stats=stats,
                   incomplete_sources=missing, collection=collection, recommendations=[],

@@ -10,6 +10,54 @@ from sqlalchemy import create_engine, select
 from harness import f02
 
 
+class FakeResponse:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+        import json
+        self.text = json.dumps(body)
+
+    def json(self):
+        return self._body
+
+
+class FakeAnalystClient:
+    """Minimal analyst API double for load-loop error handling."""
+
+    def __init__(self, scope, mode):
+        self.scope = scope
+        self.mode = mode
+        self.other = next(s for s in f02.SCOPES if s != scope)
+
+    def post(self, path, json=None):
+        if path.endswith("investigations/search"):
+            if self.mode == "search_503":
+                return FakeResponse(503, {"status": "unavailable"})
+            scope = self.other if self.mode == "search_leak" else self.scope
+            return FakeResponse(200, {
+                "status": "complete", "result_count": 1, "items": [{
+                    "content": "git", "similarity_score": 0.9,
+                    "metadata": {"scope_id": scope, "event_id": "e1"}}]})
+        if "/explanation" in path:
+            return FakeResponse(202, {})
+        if json and json.get("query") == "호스트별 통계":
+            return FakeResponse(200, {"items": [{"host_id": self.scope}]})
+        return FakeResponse(200, {
+            "analysis_id": "aid-" + self.scope,
+            "items": [{"scope_id": self.scope, "event_id": "e1"}]})
+
+    def get(self, path, params=None):
+        if "sessions/timeline" in path:
+            return FakeResponse(200, {"timelines": [{"scope_id": self.scope}]})
+        if path.endswith("aid-" + self.scope):
+            return FakeResponse(200, {
+                "items": [{"scope_id": self.scope, "event_id": "e1"}]})
+        if self.mode == "foreign_200":
+            return FakeResponse(200, {
+                "items": [{"scope_id": self.other, "event_id": "e1"}]})
+        return FakeResponse(403, {})
+
+
 class F02Tests(TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -31,6 +79,97 @@ class F02Tests(TestCase):
         for queue in card["load"]["queues"].values():
             self.assertEqual(queue["remaining"], 0)
             self.assertLess(queue["drain_seconds"], 600)
+        self.assertEqual(card["load"]["error_types"], {})
+        self.assertEqual(card["load"]["job_failures"], {})
+        self.assertEqual(card["search"]["negative"],
+                         {"empty": 3, "forbidden": 3, "unavailable": 3})
+        for scope in f02.SCOPES:
+            probe = card["search"]["probes"][scope]
+            self.assertEqual(probe["command"], "pip")
+            self.assertTrue(probe["indexed"])
+            self.assertGreaterEqual(probe["initial_events"], 1)
+
+    def test_shared_git_starting_sample(self):
+        # The Detector's first synthetic command is git, not the local
+        # fixture's pip.  The probe must follow the actual starting rows
+        # instead of searching pip and failing on a legitimate empty.
+        original = f02.fixture
+
+        def git_fixture(n):
+            row = original(n)
+            row["command_redacted"] = "git"
+            row["argv_redacted"] = ["git", "status"]
+            return row
+
+        card = {}
+        with patch.object(f02, "fixture", git_fixture):
+            f02.drill(Namespace(mode="local", profile="smoke", live=False),
+                      self.path, card)
+        for scope in f02.SCOPES:
+            self.assertEqual(card["search"]["probes"][scope]["command"], "git")
+        self.assertEqual(card["search"]["negative"],
+                         {"empty": 3, "forbidden": 3, "unavailable": 3})
+        self.assertEqual(card["load"]["requests"]["search"]["errors"], 0)
+        self.assertEqual(card["load"]["error_types"], {})
+
+    def test_empty_search_continues_but_still_fails(self):
+        # A persistent 200/empty search is a validation error: counted by
+        # kind, other steps keep measuring for the whole profile, and the
+        # drill still fails instead of aborting at the first empty.
+        card = {}
+        with patch.object(f02.InvestigationIndex, "candidates",
+                          return_value={}):
+            with self.assertRaises(f02.CheckFailure) as caught:
+                f02.drill(Namespace(mode="local", profile="smoke", live=False),
+                          self.path, card)
+        self.assertEqual(caught.exception.kind, "load:errors_present")
+        load = card["load"]
+        self.assertGreaterEqual(load["error_types"]["search:empty_result"], 3)
+        self.assertEqual(load["requests"]["search"]["errors"],
+                         load["requests"]["search"]["requests"])
+        self.assertGreater(load["requests"]["query"]["requests"], 3)
+        self.assertGreaterEqual(load["requests"]["timeline"]["requests"], 3)
+        self.assertGreaterEqual(load["requests"]["explanation"]["requests"], 3)
+        self.assertGreater(load["seconds"], 1.5)
+
+    def run_fake_load(self, mode):
+        engine = create_engine("sqlite:///" + str(self.path / (mode + ".db")),
+                               execution_options={
+                                   "schema_translate_map": {f02.AUTH_SCHEMA: None}})
+        self.addCleanup(engine.dispose)
+        for metadata in (f02.auth_metadata, f02.event_metadata,
+                         f02.index_metadata):
+            metadata.create_all(engine)
+        probes = {scope: dict(event_id="e1", command="git",
+                              start="2026-01-01T00:00:00+00:00",
+                              end="2026-01-01T00:00:00.001000+00:00",
+                              initial_events=1, labelled_events=1, indexed=True)
+                  for scope in f02.SCOPES}
+        metrics = {}
+        clients = [FakeAnalystClient(scope, mode) for scope in f02.SCOPES]
+        index = type("Index", (), {"min_similarity": 0.05})()
+        with self.assertRaises(f02.CheckFailure) as caught:
+            f02.load(f02.AccessStore(engine), index, clients, f02.Synthetic(),
+                     "smoke", None, metrics, probes=probes)
+        return caught.exception, metrics
+
+    def test_leak_aborts_immediately(self):
+        for mode, kind in (("search_leak", "search:cross_scope_leak"),
+                           ("foreign_200", "foreign:cross_scope_leak")):
+            with self.subTest(mode=mode):
+                exc, metrics = self.run_fake_load(mode)
+                self.assertIsInstance(exc, f02.LeakError)
+                self.assertEqual(exc.kind, "load:cross_scope_leak")
+                self.assertGreaterEqual(metrics["error_types"][kind], 1)
+                self.assertLess(metrics["seconds"], 1.5)
+
+    def test_general_error_continues_but_still_fails(self):
+        exc, metrics = self.run_fake_load("search_503")
+        self.assertEqual(exc.kind, "load:errors_present")
+        self.assertGreaterEqual(metrics["error_types"]["search:status_503"], 3)
+        self.assertGreater(metrics["requests"]["query"]["requests"], 3)
+        self.assertGreaterEqual(metrics["requests"]["timeline"]["requests"], 3)
+        self.assertGreater(metrics["seconds"], 1.5)
 
     def test_ledger_before_connection(self):
         path = self.path/"empty.json"
@@ -85,6 +224,29 @@ class F02Tests(TestCase):
         self.assertEqual(result["accuracy"], 0)
         with self.assertRaises(ValueError):
             f02.compare(new, dict(old, dataset="b"))
+
+    def test_coverage_middle_gap(self):
+        # Dot #63: activity only near the start and end passes span
+        # and first/last-fifth checks but must fail the middle-gap
+        # check; steady activity passes; short profiles are exempt.
+        steps = ("query", "history", "aggregate", "search",
+                 "timeline", "explanation")
+        steady = {step: [float(t) for t in range(0, 301, 30)]
+                  for step in steps}
+        self.assertEqual(f02.coverage_short_steps(steady, 300), [])
+        gapped = dict(steady)
+        gapped["search"] = [0.0, 30.0, 270.0, 300.0]
+        self.assertEqual(f02.coverage_short_steps(gapped, 300), ["search"])
+        # Gap exactly one fifth is allowed; just over is not.
+        edge = dict(steady)
+        edge["query"] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0]
+        self.assertEqual(f02.coverage_short_steps(edge, 300), [])
+        edge["query"] = [0.0, 61.0, 122.0, 183.0, 244.0, 300.0]
+        self.assertEqual(f02.coverage_short_steps(edge, 300), ["query"])
+        self.assertEqual(f02.coverage_short_steps(gapped, 5), [])
+        # The one-shot foreign check never counts as coverage.
+        foreign_only = {"foreign": [0.0]}
+        self.assertEqual(f02.coverage_short_steps(foreign_only, 300), [])
 
     def test_clock(self):
         self.assertEqual(f02.timing(None)["rto_seconds"], "not_measured")

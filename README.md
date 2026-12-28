@@ -55,8 +55,8 @@ D01 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d01_a
 
 두 GET 요청 모두 시간대가 있는 ISO 8601 시각을 사용합니다. 시작 시각은 포함하고 종료 시각은 제외합니다. 기준 구간은 평가 구간 시작 전에 끝나야 하며 경계 시각이 같아도 됩니다. 선택 필터 `scope_id`, `host_id`, `actor_id`는 로그인 권한 안에서만 동작합니다.
 
-- `/api/v2/sessions/timeline?start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z`는 범위·호스트·계정·세션별로 발생 시각과 이벤트 ID 순으로 정렬합니다. 30분 이상 공백이면 분리하며 미상 세션은 한 건씩 표시합니다. `truncated`가 참이면 500건을 초과했으므로 구간을 좁혀 주세요.
-- `/api/v2/users/changes?baseline_start=2026-01-01T00:00:00Z&baseline_end=2026-01-02T00:00:00Z&evaluation_start=2026-01-02T00:00:00Z&evaluation_end=2026-01-03T00:00:00Z`는 범위와 계정별 평가 건수에서 기준 건수를 뺀 변화량을 제공합니다. 어느 한 구간이라도 3건 미만이면 `insufficient_sample`을 표시합니다. 집계는 전체 구간을 사용하고 근거는 구간별 최신 50건까지 제공합니다.
+- `/api/v2/sessions/timeline?start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z`는 범위·호스트·계정·세션별로 발생 시각과 이벤트 ID 순으로 정렬합니다. 30분 이상 공백이면 분리하며 미상 세션은 한 건씩 표시합니다. 한 페이지는 500건이며 `truncated`가 참이면 응답의 `next_cursor`를 `cursor` 쿼리로 넘겨 다음 페이지를 가져옵니다. 커서는 권한을 넓히지 않으며 매 페이지 현재 범위를 다시 적용합니다.
+- `/api/v2/users/changes?baseline_start=2026-01-01T00:00:00Z&baseline_end=2026-01-02T00:00:00Z&evaluation_start=2026-01-02T00:00:00Z&evaluation_end=2026-01-03T00:00:00Z`는 범위와 계정별 평가 건수에서 기준 건수를 뺀 변화량을 제공합니다. 어느 한 구간이라도 3건 미만이면 `insufficient_sample`을 표시합니다. 집계는 전체 구간을 사용하고 근거는 구간별 최신 50건까지 제공하며, 이후 근거는 `evidence_next_cursor`를 `cursor` 쿼리로 넘겨 가져옵니다(집계는 모든 페이지에서 전체 구간 기준). 기본 묶음은 (scope_id, actor_id)이고 `host_id`를 지정하면 해당 호스트만 묶어 `host_id`를 함께 표시합니다.
 - `new_commands`는 같은 계정의 기준 구간에 없던 마스킹 명령과 인자 조합의 실행 건수입니다. 기준 표본이 없으면 평가값은 null입니다. `anomalies`는 이벤트별 최신 C05 판정이 alert인 건수입니다. 판정 미상과 종료 코드 미상은 별도로 집계합니다. 관련 이벤트 전체에 읽기 권한이 있는 경보 ID만 공개합니다.
 
 ## 주요 기능

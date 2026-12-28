@@ -142,8 +142,8 @@ def create_app(access_store: AccessStore|None=None, scoped_executor: ScopedAnaly
                 repo.context()  # Require a live session and read grant even for clarification.
                 plan = executor.prepare(body.query.strip())
                 if plan is None:
-                    if compat and body.query.isascii():
-                        return error_response(request, "WORKFLOW_UNAVAILABLE", 503)
+                    # Unsupported input (ASCII or not) is a clarification
+                    # request, never a 503 workflow failure.
                     result = clarification()
                     if not compat:
                         return result["structured_response"]

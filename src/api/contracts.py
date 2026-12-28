@@ -716,7 +716,7 @@ class QueryCompatResponse(BaseModel):
     tool_results: Any = None
     structured_response: Any = None
     error: str | None = None
-    status: AnalysisStatus | None = None
+    status: AnalysisStatus | Literal["clarification_needed"] | None = None
     error_code: str | None = None
     ingest_status: str | None = None
     detection_status: DetectionStatus | None = None
@@ -950,7 +950,7 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     if result_count is None and row_counts:
         result_count = sum(row_counts)
 
-    status: AnalysisStatus
+    status: AnalysisStatus | Literal["clarification_needed"]
     error_code = state.get("error_code") or stages.error_code
     warnings = list(state.get("warnings") or [])
     detection_mapped: AnalysisStatus | None = None
@@ -972,6 +972,13 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
             warnings=warnings,
         )
 
+    structured = state.get("structured_response")
+    clarification = (
+        explicit == "clarification_needed"
+        or (isinstance(structured, Mapping)
+            and structured.get("status") == "clarification_needed")
+    )
+
     all_tools_failed = bool(failed_tools) and not succeeded_tools
     graph_detection_status = state.get("detection_status")
     detection_unavailable = (
@@ -981,7 +988,14 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
         or (detection_body is not None and detection_body.status == "unavailable")
     )
 
-    if all_tools_failed:
+    if clarification:
+        # Top-level success/status must match the body's clarification_needed:
+        # not a success, not empty, and not an HTTP error either.
+        status = "clarification_needed"
+        error_code = error_code or "CLARIFICATION_NEEDED"
+        if "CLARIFICATION_NEEDED" not in warnings:
+            warnings.append("CLARIFICATION_NEEDED")
+    elif all_tools_failed:
         # Explicit complete/empty must not hide a total required-source failure.
         status = "unavailable"
         error_code = error_code or (
@@ -1042,13 +1056,16 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     ):
         error_code = error_code or "DETECTION_UNAVAILABLE"
 
-    if status in {"unavailable", "partial", "empty", "pending"}:
+    if status in {"unavailable", "partial", "empty", "pending", "clarification_needed"}:
         # Incomplete or failed work must never keep a confirmed compliance score.
         compliance_score = None
     else:
         compliance_score = _compliance_score_from_state(state)
 
-    if status == "unavailable":
+    if status == "clarification_needed":
+        http_status = 200
+        success = False
+    elif status == "unavailable":
         http_status = 503
         success = False
     elif status == "pending":
@@ -1079,6 +1096,10 @@ def classify_graph_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
 def _public_response_text(state: Mapping[str, Any], classified: Mapping[str, Any]) -> str:
     status = classified["status"]
     raw = state.get("final_response") or ""
+    if status == "clarification_needed":
+        return sanitize_public_text(
+            raw, fallback="조회 대상과 조건을 확인해 주세요."
+        ) or "조회 대상과 조건을 확인해 주세요."
     if status == "unavailable":
         return public_error_message(classified.get("error_code"))
     if status == "empty" and (not raw or looks_like_internal_leak(str(raw))):
@@ -1166,6 +1187,7 @@ def build_query_compat_response(
         error=(
             public_error_message(classified.get("error_code") or error_code)
             if (not classified["success"] or http_error)
+            and status != "clarification_needed"
             else None
         ),
         status=status,

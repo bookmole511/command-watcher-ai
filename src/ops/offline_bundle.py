@@ -52,6 +52,24 @@ _CATEGORY_DESTINATIONS = {
 }
 
 _FORBIDDEN_BUNDLE_NAMES = frozenset({".env"})
+# W25: generic placeholder wording is not a license notice or model terms.
+_GENERIC_TERMS = frozenset({
+    "see bundled license notices", "see model terms in bundle",
+    "see license", "see terms", "tbd", "unknown", "n/a", "none",
+})
+
+
+def _validate_terms(entries, *, kind, required):
+    """Each entry needs a real name and non-generic license/terms text."""
+    if required and not entries:
+        raise BundleError(f"bundle_{kind}_missing")
+    for entry in entries or ():
+        if not isinstance(entry, Mapping):
+            raise BundleError(f"bundle_{kind}_invalid")
+        name = str(entry.get("name", "")).strip()
+        text = str(entry.get("license") or entry.get("terms") or "").strip()
+        if not name or not text or text.lower() in _GENERIC_TERMS:
+            raise BundleError(f"bundle_{kind}_generic_or_missing:{name or '?'}")
 _FORBIDDEN_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 
 
@@ -177,6 +195,12 @@ def build_bundle(
 
     if not any(kind == "wheel" for _src, _rel, kind in plan):
         raise BundleError("bundle_has_no_wheels")
+    # W25: record actual license notices and model terms, never generic
+    # placeholder text. Model terms are required whenever a model ships.
+    _validate_terms(licenses, kind="licenses", required=True)
+    _validate_terms(model_terms, kind="model_terms",
+                    required=gguf_model is not None
+                    or embedding_model_dir is not None)
 
     files: list[BundleFile] = []
     seen: set[str] = set()
@@ -254,6 +278,13 @@ def verify_bundle(
     for key in ("os", "arch", "python"):
         if str(recorded.get(key, "")).lower() != str(expected_target.get(key, "")).lower():
             raise BundleError(f"target_mismatch:{key}")
+
+    kinds = {str(entry.get("kind", "")) for entry in manifest["files"]
+             if isinstance(entry, dict)}
+    _validate_terms(manifest.get("licenses"), kind="licenses",
+                    required="wheel" in kinds)
+    _validate_terms(manifest.get("model_terms"), kind="model_terms",
+                    required=bool(kinds & {"gguf_model", "embedding_model"}))
 
     listed: set[str] = set()
     for entry in manifest["files"]:

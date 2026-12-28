@@ -151,21 +151,46 @@ def _rates(row):
     return stats
 
 
+def _not_quarantined():
+    status = events.c.ingest_status
+    return or_(status.is_(None), status != "quarantined")
+
+
 def event_stats(conn, filters):
-    return _rates(conn.execute(select(*_counts()).where(*filters)).mappings().one())
+    # W10: quarantined events never enter audit/recommendation totals;
+    # they are reported separately as quarantined_events.
+    code = events.c.exit_code
+    live = _not_quarantined()
+    counts = (
+        func.count(case((live, 1))).label("total_events"),
+        func.count(case((and_(live, code.is_not(None)), 1))).label("known"),
+        func.count(case((and_(live, code == 0), 1))).label("success_count"),
+        func.count(case((~live, 1))).label("quarantined_events"),
+    )
+    stats = _rates(conn.execute(select(*counts).where(*filters)).mappings().one())
+    return stats
 
 
 def audit_hits(conn, filters):
     e, h = events.c, rule_hits.c
     return conn.execute(select(e.scope_id, e.event_id, e.occurred_at, e.actor_name,
         h.rule_hit_id, h.rule_id, h.severity).select_from(events.join(rule_hits, and_(
-            e.scope_id == h.scope_id, e.event_id == h.event_id))).where(*filters).order_by(
+            e.scope_id == h.scope_id, e.event_id == h.event_id))).where(
+            *filters, _not_quarantined()).order_by(
             e.occurred_at, e.scope_id, e.event_id, h.rule_hit_id)).all()
 
 
 def collection_health(conn, filters, plan):
-    # B05 sequence numbers start at one. A heartbeat advertises a watermark,
-    # but cannot fill a missing delivery. Retries count once per collector.
+    """Judge collection completeness for the window itself (W9).
+
+    A collector row received at/after ``window_end`` is late delivery, not
+    by itself a gap: delivered sequences count whenever they arrived.
+    Conversely, holes or errors above the window's sequence ceiling (the
+    highest sequence linked to a visible window event, or a heartbeat
+    watermark advertised before window_end) belong to later windows and
+    do not mark this window incomplete. B05 sequence numbers start at
+    one; retries count once per collector.
+    """
     e, r = events.c, collector_rows.c
     covered = select(r.line_no).where(
         r.scope_id == e.scope_id, r.collector_id == e.collector_id,
@@ -173,22 +198,41 @@ def collection_health(conn, filters, plan):
         r.sequence_no.is_not(None)).correlate(events).exists()
     visible = select(e.scope_id, e.collector_id,
         func.count(case((~covered, 1))).label("missing")).where(*filters).group_by(
-            e.scope_id, e.collector_id).subquery()
-    v = visible.c
-    start, end = (t.astimezone(timezone.utc).replace(tzinfo=None) for t in (plan.start, plan.end))
-    delivered = case((r.outcome != "heartbeat", r.sequence_no))
-    error = and_(r.received_at >= start, or_(r.outcome.in_(("conflict", "quarantine")),
-                                           r.gap_start.is_not(None), r.gap_end.is_not(None)))
-    stmt = select(v.missing, func.count(r.line_no).label("entries"),
-                  func.max(r.sequence_no).label("watermark"),
-                  func.count(distinct(delivered)).label("delivered"),
-                  func.count(case((error, 1))).label("errors")).select_from(
-        visible.outerjoin(collector_rows, and_(v.scope_id == r.scope_id,
-            v.collector_id == r.collector_id, r.received_at < end))).group_by(
-                v.scope_id, v.collector_id, v.missing)
-    gap = any(row.missing or not row.entries or row.errors or row.watermark is None or
-              row.watermark != row.delivered for row in conn.execute(stmt))
-    return {"gap": gap}
+            e.scope_id, e.collector_id)
+    start, end = (t.astimezone(timezone.utc).replace(tzinfo=None)
+                  for t in (plan.start, plan.end))
+    for row in conn.execute(visible):
+        if row.missing or row.collector_id is None:
+            return {"gap": True}
+        mine = (r.scope_id == row.scope_id, r.collector_id == row.collector_id)
+        window_events = select(e.event_id).where(
+            *filters, e.scope_id == row.scope_id,
+            e.collector_id == row.collector_id)
+        linked = conn.scalar(select(func.max(r.sequence_no)).where(
+            *mine, r.outcome.in_(("accepted", "duplicate")),
+            r.event_id.in_(window_events)))
+        heartbeat = conn.scalar(select(func.max(r.sequence_no)).where(
+            *mine, r.outcome == "heartbeat", r.received_at < end))
+        ceiling = max((value for value in (linked, heartbeat)
+                       if value is not None), default=None)
+        entries = conn.scalar(select(func.count()).where(*mine)) or 0
+        if not entries or ceiling is None:
+            return {"gap": True}
+        delivered = conn.scalar(select(func.count(distinct(r.sequence_no))).where(
+            *mine, r.outcome != "heartbeat",
+            r.sequence_no >= 1, r.sequence_no <= ceiling)) or 0
+        if delivered != ceiling:
+            return {"gap": True}
+        error = and_(
+            or_(r.outcome.in_(("conflict", "quarantine")),
+                r.gap_start.is_not(None), r.gap_end.is_not(None)),
+            or_(and_(r.received_at >= start, r.received_at < end),
+                r.sequence_no <= ceiling,
+                r.gap_start <= ceiling))
+        errors = conn.scalar(select(func.count()).where(*mine, error)) or 0
+        if errors:
+            return {"gap": True}
+    return {"gap": False}
 
 
 def _commands(conn, filters):
@@ -212,16 +256,25 @@ def _report(conn, ctx, plan, actor_id):
         return compliance_report(plan, read(event_stats), read(audit_hits),
                                  read(collection_health, plan))
 
+    # W8: a recommendation over a collection gap is unavailable, never
+    # complete. A failed health check is likewise not evidence of health.
+    try:
+        collection = collection_health(conn, filters, plan)
+    except Exception:
+        collection = None
     stats = event_stats(conn, filters)
-    commands = _commands(conn, filters)
+    live_filters = [*filters, _not_quarantined()]
+    commands = _commands(conn, live_filters)
     scope = plan.model_copy(update={"user_name": None})
-    candidates = _commands(conn, _filters(scope, ctx)) if plan.user_name else commands
+    candidates = (_commands(conn, [*_filters(scope, ctx), _not_quarantined()])
+                  if plan.user_name else commands)
     reliable = [dict(item, total_uses=item["total_events"]) for item in candidates
                 if item["known"] >= 2 and item["success_rate"] >= 70]
     c = events.c
     recent = conn.execute(select(c.command_redacted, c.occurred_at, c.exit_code).where(
-        *filters, c.command_redacted.in_(CATALOG)).order_by(
+        *live_filters, c.command_redacted.in_(CATALOG)).order_by(
             c.occurred_at.desc(), c.scope_id, c.event_id).limit(25))
     sequence = [dict(command=cmd, timestamp=t.replace(tzinfo=timezone.utc).isoformat(),
                      exit_code=code) for cmd, t, code in recent if cmd in CATALOG]
-    return recommendation_report(plan, stats, commands, sequence, reliable)
+    return recommendation_report(plan, stats, commands, sequence, reliable,
+                                 collection=collection)

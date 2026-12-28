@@ -10,7 +10,8 @@ from sqlalchemy.schema import CreateTable
 
 from src.access.index_worker import run
 from src.access.schema import events, index_deletions, index_metadata, index_runs
-from src.tools.chroma_retriever import COLLECTION, InvestigationIndex, LocalEmbedder
+from src.tools.chroma_retriever import (
+    COLLECTION, InvestigationIndex, LocalEmbedder, document_id)
 from tests import test_d03_query_execution as fixture
 
 URL = "/api/v2/investigations/search"
@@ -27,8 +28,13 @@ class MemoryCollection:
     def upsert(self, ids, documents, metadatas, embeddings):
         self.docs.update(zip(ids, zip(documents, metadatas)))
 
-    def get(self, ids, include):
-        return {"ids": [key for key in ids if key in self.docs]}
+    def get(self, ids=None, include=None, where=None, limit=None, offset=0):
+        keys = [key for key in (ids or self.docs) if key in self.docs]
+        keys = keys[offset:offset + limit] if limit is not None else keys[offset:]
+        return {"ids": keys,
+                "metadatas": [self.docs[key][1] for key in keys],
+                "embeddings": [LocalEmbedder().embed_query(self.docs[key][0])
+                               for key in keys]}
 
     def delete(self, ids):
         for key in ids:
@@ -103,6 +109,26 @@ class IndexTests(TestCase):
         self.client.headers["Authorization"] = "Bearer " + "x"*43
         self.assertEqual(self.search().status_code, 401)
         self.assertEqual(self.embedder.embed_query.call_count, 3)
+
+    def test_search_backfills_past_unauthorized_hits(self):
+        # Dot #63: unauthorized candidates rank first; SQL
+        # reauthorization must backfill top_k from allowed rows
+        # instead of trimming to top_k before the check.
+        run(self.engine, self.index)
+        order = [("a", "cross"), ("a", "hidden"), ("b", "other"),
+                 ("a", "first"), ("a", "today"), ("a", "last")]
+        docs = self.index.collection.docs
+        keys = [document_id(scope, event) for scope, event in order]
+        with patch.object(self.index.collection, "query", return_value={
+                "ids": [keys],
+                "distances": [[0.01, 0.02, 0.03, 0.1, 0.2, 0.3]],
+                "metadatas": [[docs[key][1] for key in keys]]}):
+            response = self.search(top_k=2)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["result_count"], 2)
+        self.assertEqual([i["metadata"]["event_id"] for i in body["items"]],
+                         ["first", "today"])
 
     def test_failures(self):
         def unavailable():

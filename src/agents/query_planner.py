@@ -243,7 +243,8 @@ def _parse(q, now):
         return Stopped()
     elif ranking:
         op = "command_frequency"
-    elif fields.keys() - {"start", "end", "days"} or re.search("로그|명령|이력|내역", rest):
+    elif fields or re.search("로그|명령|이력|내역", rest):
+        # A bare period ("어제") means that period's logs, like "어제 로그".
         return Logs(**fields)
     else:
         return Stopped()
