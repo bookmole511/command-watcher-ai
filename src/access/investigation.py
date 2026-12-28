@@ -357,6 +357,36 @@ class InvestigationRepository:
             hits.append(dict(hit))
         return hits
 
+    @staticmethod
+    def _deletion_state(conn, scope_id, event_ids):
+        """(ledger_available, deletion-requested event ids) for one scope.
+
+        A missing ledger table/column (E01 not provisioned, or schema drift)
+        is reported as unavailable so callers fail closed: without the
+        ledger there is no proof an event was not deletion-requested. Any
+        other database error propagates instead of being disguised.
+        """
+        event_ids = sorted({event_id for event_id in event_ids if event_id})
+        if not event_ids:
+            return True, set()
+        try:
+            with conn.begin_nested():
+                # Select every ledger column so a missing column anywhere in
+                # the projection is detected, not just scope/event.
+                rows = conn.execute(select(
+                    index_deletions.c.scope_id,
+                    index_deletions.c.event_id,
+                    index_deletions.c.requested_at,
+                    index_deletions.c.applied_at,
+                ).where(
+                    index_deletions.c.scope_id == scope_id,
+                    index_deletions.c.event_id.in_(event_ids))).mappings().all()
+        except DBAPIError as exc:
+            if not _missing_table_or_column(exc):
+                raise
+            return False, set()
+        return True, {row["event_id"] for row in rows}
+
     def _explanations_for_evidence(self, conn, scope_id, rows):
         """Read-only detector explanations for already-authorized evidence rows.
 
@@ -364,24 +394,21 @@ class InvestigationRepository:
         scope; the query is scoped to that scope and those detection ids, so
         no other scope's explanation is ever fetched. Each row is revalidated
         against scope + detection + event before any text is exposed. An
-        absent table (detector migration 007 / 008 rollback) or absent row
-        yields "unavailable" instead of failing the alert read. A deletion
-        request in the E01 ledger suppresses the text entirely; an absent
-        ledger (E01 not provisioned) means no deletions are recorded.
+        absent explanation table (detector migration 007 / 008 rollback) or
+        absent row yields "unavailable" instead of failing the alert read.
+        A deletion request in the E01 ledger suppresses the text entirely,
+        and so does an absent/malformed ledger: fail closed with
+        ``deletion_ledger_unavailable`` rather than assuming no deletions.
         """
         if not rows:
             return {}
         detection_ids = sorted({row["detection_id"] for row in rows})
         event_ids = sorted({row["event_id"] for row in rows})
-        deleted = set()
-        try:
-            with conn.begin_nested():
-                deleted = set(conn.scalars(select(index_deletions.c.event_id).where(
-                    index_deletions.c.scope_id == scope_id,
-                    index_deletions.c.event_id.in_(event_ids))))
-        except DBAPIError as exc:
-            if not _missing_table_or_column(exc):
-                raise
+        ledger_available, deleted = self._deletion_state(conn, scope_id, event_ids)
+        if not ledger_available:
+            return {row["detection_id"]: _unavailable_explanation(
+                        "deletion_ledger_unavailable")
+                    for row in rows}
         found = {}
         try:
             with conn.begin_nested():
@@ -612,7 +639,41 @@ class InvestigationRepository:
                 return None
         return evidence_rows
 
-    def _case_public(self, case_row, evidence_rows):
+    def _case_public(self, conn, case_row, evidence_rows):
+        """Case response with the copied explanation reauthorized per read.
+
+        The stored snapshot is immutable and is never rewritten here. But a
+        snapshot explanation copied at registration must not bypass a later
+        deletion request (or a missing deletion ledger), so every case
+        response -- create, list, and get -- re-checks the E01 ledger for
+        the case scope and replaces the snapshot's explanation in the
+        response copy with an unavailable/suppressed object when the ledger
+        is absent or the event is deletion-requested. Callers have already
+        hidden cases whose evidence is not grant-authorized.
+        """
+        ledger_available, deleted = self._deletion_state(
+            conn, case_row["scope_id"],
+            [item["event_id"] for item in evidence_rows])
+        evidence = []
+        for item in evidence_rows:
+            snapshot = (item["snapshot"] if isinstance(item["snapshot"], dict)
+                        else json.loads(item["snapshot"]))
+            if isinstance(snapshot, dict):
+                if not ledger_available:
+                    snapshot = {**snapshot, "explanation": _unavailable_explanation(
+                        "deletion_ledger_unavailable")}
+                elif item["event_id"] in deleted:
+                    snapshot = {**snapshot, "explanation": _unavailable_explanation(
+                        "deletion_requested")}
+            evidence.append({
+                "evidence_id": item["evidence_id"],
+                "alert_id": item["alert_id"],
+                "detection_id": item["detection_id"],
+                "event_id": item["event_id"],
+                "timeline_order": item["timeline_order"],
+                "reason": item["reason"],
+                "snapshot": snapshot,
+            })
         return {
             "case_id": case_row["case_id"],
             "scope_id": case_row["scope_id"],
@@ -626,16 +687,7 @@ class InvestigationRepository:
             "version": int(case_row["version"]),
             "created_at": _iso(case_row["created_at"]),
             "updated_at": _iso(case_row["updated_at"]),
-            "evidence": [{
-                "evidence_id": item["evidence_id"],
-                "alert_id": item["alert_id"],
-                "detection_id": item["detection_id"],
-                "event_id": item["event_id"],
-                "timeline_order": item["timeline_order"],
-                "reason": item["reason"],
-                "snapshot": item["snapshot"] if isinstance(item["snapshot"], dict)
-                else json.loads(item["snapshot"]),
-            } for item in evidence_rows],
+            "evidence": evidence,
         }
 
     def create_case(self, *, alert_id, title, summary, scope_id=None, severity=None,
@@ -674,9 +726,11 @@ class InvestigationRepository:
                     "detection": item["detection"],
                     "event": item["event"],
                     "rule_hits": item["rule_hits"],
-                    # Point-in-time copy: the snapshot is immutable, so later
-                    # explanation updates (or a later deletion request) do not
-                    # rewrite what was registered. See docs/E03_EXPLANATIONS.md.
+                    # Point-in-time copy: the stored snapshot is immutable,
+                    # so later explanation updates or deletion requests do
+                    # not rewrite it. Case responses still reauthorize this
+                    # copy against the deletion ledger (see _case_public).
+                    # See docs/E03_EXPLANATIONS.md.
                     "explanation": item["explanation"],
                 }
                 evidence_id = str(uuid4())
@@ -694,7 +748,7 @@ class InvestigationRepository:
             evidence_rows = conn.execute(select(case_evidence).where(
                 case_evidence.c.case_id == case_id).order_by(case_evidence.c.timeline_order)
             ).mappings().all()
-            return self._case_public(case_row, evidence_rows)
+            return self._case_public(conn, case_row, evidence_rows)
         return self._run("cases.create", write, roles=READ_ROLES, require_roles=CASE_WRITE_ROLES)
 
     def _visible_case_filter(self, ctx, scope_id=None):
@@ -741,7 +795,7 @@ class InvestigationRepository:
             for row in rows:
                 evidence_rows = self._case_visible(conn, ctx, row)
                 if evidence_rows is not None:
-                    items.append(self._case_public(row, evidence_rows))
+                    items.append(self._case_public(conn, row, evidence_rows))
             return {"items": items, "total": int(total or 0), "limit": limit, "offset": offset}
         return self._run("cases.list", read, roles=READ_ROLES, filters=(scope_id, None, None))
 
@@ -761,5 +815,5 @@ class InvestigationRepository:
             evidence_rows = self._case_visible(conn, ctx, rows[0])
             if evidence_rows is None:
                 return _MISSING
-            return self._case_public(rows[0], evidence_rows)
+            return self._case_public(conn, rows[0], evidence_rows)
         return self._run("cases.detail", read, roles=READ_ROLES)

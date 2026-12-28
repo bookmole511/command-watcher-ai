@@ -202,7 +202,12 @@ detection_explanations = Table("detection_explanations", detector_metadata,
     Column("slot_no", Integer),
     Column("created_at", UTC_DT, nullable=False),
     Column("updated_at", UTC_DT, nullable=False),
-    Column("completed_at", UTC_DT), **OPTIONS)
+    Column("completed_at", UTC_DT),
+    # Mirror detector migration 008: one job owns at most one explanation
+    # per scope (NULL job_id rows may repeat). Read-only projection only;
+    # detector Alembic remains the schema owner.
+    UniqueConstraint("scope_id", "job_id", name="uq_explanation_scope_job"),
+    **OPTIONS)
 
 
 def _auth_schema_name(connection):

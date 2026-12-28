@@ -222,6 +222,28 @@
     }
   }
 
+  function renderExplanation(explanation) {
+    // Detector explanation display states. Only "generated" may show model
+    // text; fallback states show fallback_text; queued/running/unavailable
+    // show neither, even if a payload carried text. textContent only.
+    var fallbackStates = ["fallback", "deferred_capacity", "busy", "dead"];
+    var knownStates = fallbackStates.concat(
+      ["generated", "queued", "running", "unavailable"]);
+    var status = explanation && knownStates.indexOf(explanation.status) !== -1
+      ? explanation.status : "unavailable";
+    var block = document.createElement("div");
+    block.className = "explanation";
+    block.appendChild(textNode("p", "Explanation: " + status));
+    var body = null;
+    if (status === "generated") body = explanation.text;
+    else if (fallbackStates.indexOf(status) !== -1) body = explanation.fallback_text;
+    if (body) block.appendChild(textNode("p", body));
+    if (explanation && explanation.error_code) {
+      block.appendChild(textNode("p", "Explanation error: " + explanation.error_code));
+    }
+    return block;
+  }
+
   function renderDetail(alert) {
     var root = $("detail");
     root.replaceChildren();
@@ -243,6 +265,7 @@
       block.appendChild(textNode("p", "Detection " + detection.detection_id + " · " + detection.status + " · generation " + detection.generation));
       var hits = (item.rule_hits || []).map(function (hit) { return hit.rule_id; }).join(", ");
       block.appendChild(textNode("p", hits ? "Rules: " + hits : "Rules: none"));
+      block.appendChild(renderExplanation(item.explanation));
       root.appendChild(block);
     });
     $("triage-status").value = alert.state;
