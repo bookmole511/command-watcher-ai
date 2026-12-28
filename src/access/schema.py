@@ -180,6 +180,30 @@ rule_hits = Table("rule_hits", detector_metadata,
     Column("source", String(16), nullable=False),
     Column("created_at", UTC_DT, nullable=False), **OPTIONS)
 
+# Detector migration 008 read-only projection. Detector Alembic owns this
+# table and its explain worker writes it; Watcher only SELECTs it for display
+# and must never create, migrate, or write it. It may be absent entirely on a
+# detector still at migration 007 (or after an 008 rollback).
+detection_explanations = Table("detection_explanations", detector_metadata,
+    Column("scope_id", String(128), primary_key=True),
+    Column("detection_id", String(128), primary_key=True),
+    Column("event_id", String(128), nullable=False),
+    Column("generation", String(128), nullable=False),
+    Column("severity", String(16), nullable=False),
+    Column("detection_status", String(32), nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("explanation_text", Text),
+    Column("fallback_text", Text),
+    Column("allowed_sentences", JSON(none_as_null=True)),
+    Column("evidence_ids", JSON(none_as_null=True)),
+    Column("model_id", String(128)),
+    Column("error_code", String(64)),
+    Column("job_id", String(128)),
+    Column("slot_no", Integer),
+    Column("created_at", UTC_DT, nullable=False),
+    Column("updated_at", UTC_DT, nullable=False),
+    Column("completed_at", UTC_DT), **OPTIONS)
+
 
 def _auth_schema_name(connection):
     translate = connection.get_execution_options().get("schema_translate_map") or {}

@@ -38,3 +38,41 @@ E02 평문도 동일 문장과 정확히 일치할 때만 허용한다. 임의 �
 권한 버전이나 범위가 변하면 403으로 차단한다. 작업자는 세션 토큰을 보관하지 않고 현재 계정과 권한을 다시 확인한다.
 목록은 해당 이벤트의 삭제 대장을 대조한다. 전체 구성 이벤트가 기록되지 않은 과거 집계는 해당 범위에 삭제 기록이
 하나라도 있으면 보수적으로 설명을 차단한다. 삭제 또는 권한 회수로 차단된 작업은 일반 사용자 대장에서도 숨긴다.
+
+## 탐지 설명 표시 (Detector migration 008, 읽기 전용)
+
+위 E03 분석 설명 대기열(Watcher 소유 `explanations` 테이블, `explain_worker`)과 탐지 설명은 별개다.
+탐지 설명은 Detector의 explain worker가 Detector DB의 `detection_explanations` 테이블(migration 008)에
+쓰고, Watcher는 경보 상세의 증거 항목마다 `evidence[].explanation`으로 **읽기만** 한다.
+Watcher는 이 테이블을 만들거나 마이그레이션하거나 쓰지 않으며, Detector Alembic이 스키마 소유자다.
+탐지·경보·정확한 SQL 조사는 설명 상태와 무관하게 동작하고, 설명이 없거나 실패해도 경보 조회는
+실패하지 않고 아래 상태로 구분해 표시한다.
+
+표시 객체는 `{status, text, fallback_text, severity, detection_status, model_id, error_code,
+updated_at, completed_at}`이다. 이미 권한이 확인된 증거 행에 대해서만, 같은 scope의 탐지 ID로
+조회하고 scope·detection·event가 모두 일치할 때만 본문을 노출한다. 불일치하면 본문 없이
+`unavailable`이다. 다른 scope의 설명은 조회 자체를 하지 않는다.
+
+| status | 표시 |
+|---|---|
+| `generated` | `text`에 생성된 설명. `fallback_text`는 null |
+| `fallback` | 모델 출력이 거부돼 고정 폴백 사용. `text`는 null, `fallback_text` 표시 |
+| `deferred_capacity` | 용량 부족으로 연기됨(LLM OFF 포함). `fallback_text` 표시 |
+| `busy` | 모델 슬롯이 바빠 대기 중. `fallback_text` 표시 |
+| `dead` | 재시도 소진으로 종료. `fallback_text`와 `error_code` 표시 |
+| `queued` / `running` | 대기·생성 중. 본문 없음 |
+| `unavailable` | 설명 없음·사용 불가. 본문 없음 |
+
+Detector가 아직 migration 007이거나 008을 롤백해 테이블이 없으면, 행이 없을 때와 마찬가지로
+`unavailable`로 표시하고 경보 조회와 사건 등록은 계속 동작한다. Watcher는 테이블을 만들거나
+지우지 않으므로 008 적용·롤백은 Detector Alembic만으로 완결되며, 롤백 후 재적용해도 Watcher
+변경은 필요 없다. 알 수 없는 status 값도 본문 없이 `unavailable`(`error_code=unknown_status`)로
+닫는다.
+
+E01 삭제 대장(`index_deletions`)에 해당 scope·event의 삭제 요청이 있으면 설명 본문을 숨기고
+`unavailable`(`error_code=deletion_requested`)로 표시한다. 삭제 대장이 아직 준비되지 않은
+환경에서는 삭제 기록이 없는 것으로 본다.
+
+사건 등록 시 증거 스냅샷에는 등록 시점의 설명 객체가 함께 동결된다. 스냅샷은 불변이므로
+이후 설명이 갱신되거나 삭제 요청이 들어와도 등록된 스냅샷은 바뀌지 않는다. 최신 상태와
+삭제 반영은 경보 상세의 실시간 표시에서 확인한다.

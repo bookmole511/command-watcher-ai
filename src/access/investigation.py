@@ -16,8 +16,8 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from src.api.access import AccessFailure, AccessStore, Identity, READ_ROLES
 from src.access.schema import (
-    alert_events, alert_notes, alerts, case_evidence, cases, detections,
-    events, rule_hits,
+    alert_events, alert_notes, alerts, case_evidence, cases, detection_explanations,
+    detections, events, index_deletions, rule_hits,
 )
 
 _MISSING = object()
@@ -49,6 +49,14 @@ _DETECTION_PUBLIC = (
     "detection_id", "event_id", "generation", "rule_version", "status", "score",
     "decision", "rule_ids", "missing_signals", "evidence_ids", "created_at",
 )
+# Detector migration 008 explanation display states. Only "generated" may
+# carry model text; the fallback states carry the detector's fallback text
+# instead. queued/running are pending and carry neither. Anything else
+# (including a stored "unavailable" or an unrecognised value) fails closed.
+_EXPLANATION_FALLBACK_STATES = frozenset(
+    {"fallback", "deferred_capacity", "busy", "dead"})
+_EXPLANATION_KNOWN_STATES = _EXPLANATION_FALLBACK_STATES | {
+    "generated", "queued", "running", "unavailable"}
 
 
 def _identifier(value, *, max_length=128):
@@ -73,6 +81,60 @@ def _public_detection(row):
     value = {key: row[key] for key in _DETECTION_PUBLIC}
     value["created_at"] = _iso(value["created_at"])
     return value
+
+
+def _unavailable_explanation(error_code=None):
+    return {
+        "status": "unavailable",
+        "text": None,
+        "fallback_text": None,
+        "severity": None,
+        "detection_status": None,
+        "model_id": None,
+        "error_code": error_code,
+        "updated_at": None,
+        "completed_at": None,
+    }
+
+
+def _public_explanation(row):
+    """Display object for one revalidated detection_explanations row."""
+    status = row["status"]
+    if status not in _EXPLANATION_KNOWN_STATES:
+        return _unavailable_explanation("unknown_status")
+    if status == "unavailable":
+        return _unavailable_explanation(row["error_code"])
+    return {
+        "status": status,
+        "text": row["explanation_text"] if status == "generated" else None,
+        "fallback_text": (row["fallback_text"]
+                          if status in _EXPLANATION_FALLBACK_STATES else None),
+        "severity": row["severity"],
+        "detection_status": row["detection_status"],
+        "model_id": row["model_id"],
+        "error_code": row["error_code"],
+        "updated_at": _iso(row["updated_at"]),
+        "completed_at": _iso(row["completed_at"]),
+    }
+
+
+def _missing_table_or_column(exc):
+    """True only for absent table/column (detector 007, E01 not provisioned).
+
+    Other database failures must surface, not be disguised as "unavailable".
+    """
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        args = getattr(current, "args", ())
+        if args and args[0] in (1054, 1146):  # MariaDB unknown column/table
+            return True
+        message = str(current).lower()
+        if "no such table" in message or "no such column" in message:
+            return True
+        current = getattr(current, "orig", None) or getattr(current, "__cause__", None)
+    return False
 
 
 def snapshot_conflict(exc):
@@ -295,6 +357,73 @@ class InvestigationRepository:
             hits.append(dict(hit))
         return hits
 
+    def _explanations_for_evidence(self, conn, scope_id, rows):
+        """Read-only detector explanations for already-authorized evidence rows.
+
+        ``rows`` are the grant-filtered evidence rows for one alert in one
+        scope; the query is scoped to that scope and those detection ids, so
+        no other scope's explanation is ever fetched. Each row is revalidated
+        against scope + detection + event before any text is exposed. An
+        absent table (detector migration 007 / 008 rollback) or absent row
+        yields "unavailable" instead of failing the alert read. A deletion
+        request in the E01 ledger suppresses the text entirely; an absent
+        ledger (E01 not provisioned) means no deletions are recorded.
+        """
+        if not rows:
+            return {}
+        detection_ids = sorted({row["detection_id"] for row in rows})
+        event_ids = sorted({row["event_id"] for row in rows})
+        deleted = set()
+        try:
+            with conn.begin_nested():
+                deleted = set(conn.scalars(select(index_deletions.c.event_id).where(
+                    index_deletions.c.scope_id == scope_id,
+                    index_deletions.c.event_id.in_(event_ids))))
+        except DBAPIError as exc:
+            if not _missing_table_or_column(exc):
+                raise
+        found = {}
+        try:
+            with conn.begin_nested():
+                explanation_rows = conn.execute(select(
+                    detection_explanations.c.scope_id,
+                    detection_explanations.c.detection_id,
+                    detection_explanations.c.event_id,
+                    detection_explanations.c.severity,
+                    detection_explanations.c.detection_status,
+                    detection_explanations.c.status,
+                    detection_explanations.c.explanation_text,
+                    detection_explanations.c.fallback_text,
+                    detection_explanations.c.model_id,
+                    detection_explanations.c.error_code,
+                    detection_explanations.c.updated_at,
+                    detection_explanations.c.completed_at,
+                ).where(
+                    detection_explanations.c.scope_id == scope_id,
+                    detection_explanations.c.detection_id.in_(detection_ids),
+                )).mappings().all()
+        except DBAPIError as exc:
+            if not _missing_table_or_column(exc):
+                raise
+            explanation_rows = []
+        for item in explanation_rows:
+            found[item["detection_id"]] = item
+        explanations = {}
+        for row in rows:
+            detection_id = row["detection_id"]
+            if row["event_id"] in deleted:
+                explanations[detection_id] = _unavailable_explanation(
+                    "deletion_requested")
+                continue
+            item = found.get(detection_id)
+            if (item is None or item["scope_id"] != scope_id
+                    or item["detection_id"] != detection_id
+                    or item["event_id"] != row["event_id"]):
+                explanations[detection_id] = _unavailable_explanation()
+                continue
+            explanations[detection_id] = _public_explanation(item)
+        return explanations
+
     def _evidence(self, conn, ctx, scope_id, alert_id, *, roles):
         rows = conn.execute(
             select(detections, events)
@@ -310,6 +439,7 @@ class InvestigationRepository:
                 _grant_terms(ctx, roles),
             ).order_by(events.c.occurred_at, events.c.event_id, detections.c.detection_id)
         ).mappings().all()
+        explanations = self._explanations_for_evidence(conn, scope_id, rows)
         evidence = []
         for row in rows:
             detection = _public_detection(row)
@@ -318,6 +448,7 @@ class InvestigationRepository:
                 "event": _public_event(row),
                 "rule_hits": self._rule_hits_for_detection(
                     conn, scope_id, row["event_id"], detection),
+                "explanation": explanations[row["detection_id"]],
             })
         return evidence
 
@@ -543,6 +674,10 @@ class InvestigationRepository:
                     "detection": item["detection"],
                     "event": item["event"],
                     "rule_hits": item["rule_hits"],
+                    # Point-in-time copy: the snapshot is immutable, so later
+                    # explanation updates (or a later deletion request) do not
+                    # rewrite what was registered. See docs/E03_EXPLANATIONS.md.
+                    "explanation": item["explanation"],
                 }
                 evidence_id = str(uuid4())
                 try:
