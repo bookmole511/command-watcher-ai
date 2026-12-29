@@ -184,6 +184,20 @@ class StartupAndMetricsTests(unittest.TestCase):
             self.assertEqual(client.get("/health/live").json(), {"status": "ok"})
             self.assertEqual(client.get("/health/llm").status_code, 503)
 
+    def test_startup_bootstraps_missing_deletion_ledger(self):
+        # Regression (2026-12-29 VM web-use): without the index worker,
+        # index_deletions never existed and every explanation was hidden
+        # as deletion_ledger_unavailable. Startup must create it.
+        from sqlalchemy import inspect
+        from src.access.schema import index_deletions
+        index_deletions.drop(self.engine)
+        self.assertNotIn("index_deletions", inspect(self.engine).get_table_names())
+        app = create_app(self.store, investigation_index=FakeIndex(),
+                         inference_client=FakeLlama(True))
+        asyncio.run(run_startup_sequence(app))
+        self.assertTrue(app.state.index_tables_ready)
+        self.assertIn("index_deletions", inspect(self.engine).get_table_names())
+
     def test_disabled_optional_and_db_failure_gates_later_stages(self):
         app = create_app(self.store, investigation_index=FakeIndex(),
                          inference_client=FakeLlama(True))
