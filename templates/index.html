@@ -87,13 +87,28 @@
                             <option value="Critical">긴급</option>
                         </select>
                     </div>
+                    <div>
+                        <label for="filter-score">점수</label>
+                        <select id="filter-score">
+                            <option value="">전체</option>
+                            <option value="high">60% 이상</option>
+                            <option value="rule">30% 미만 규칙 경보</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="filter-sort">정렬</label>
+                        <select id="filter-sort">
+                            <option value="recent">최신순</option>
+                            <option value="score">점수 높은 순</option>
+                        </select>
+                    </div>
                     <button id="refresh" type="button">경보 조회</button>
                     <span class="muted">조회된 경보 <span id="alert-count">0</span></span>
                 </div>
                 <div class="table-wrap">
                 <table>
                     <thead>
-                        <tr><th>범위</th><th>경보</th><th>심각도</th><th>상태</th><th>버전</th><th>근거</th></tr>
+                        <tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th><th>심각도</th><th>상태</th><th>근거</th></tr>
                     </thead>
                     <tbody id="alert-rows"></tbody>
                 </table>
@@ -104,6 +119,7 @@
             <div id="actions" hidden>
             <form id="triage-form" class="card">
                 <h2>처리 상태 변경</h2>
+                <p class="muted">정상 확인이면 메모 남기고 해결로. 비정상이면 사건 등록하면 경보가 자동으로 조사 중이 됩니다.</p>
                 <label for="triage-status">상태</label>
                 <select id="triage-status">
                     <option value="open">신규</option>
@@ -118,12 +134,20 @@
             </form>
             <form id="case-form" class="card">
                 <h2>사건 등록</h2>
+                <p class="muted">사건 등록은 근거를 고정하는 정식 조사 기록입니다. 결론을 등록하면 경보가 자동으로 해결됩니다.</p>
                 <label for="case-title">사건 제목</label>
                 <input required id="case-title" maxlength="256">
                 <label for="case-summary">사건 요약</label>
                 <textarea id="case-summary" rows="3" maxlength="4096"></textarea>
                 <div class="row"><button type="submit">사건 등록</button></div>
                 <p id="case-result" class="muted"></p>
+            </form>
+            <form id="case-close-form" class="card" hidden>
+                <h2>사건 결론</h2>
+                <p class="muted">사건 <span id="case-close-id"></span></p>
+                <label for="case-conclusion">결론</label>
+                <textarea id="case-conclusion" rows="3" maxlength="4096" required></textarea>
+                <div class="row"><button type="submit">사건 결론 등록</button></div>
             </form>
         </div>
         </section>
