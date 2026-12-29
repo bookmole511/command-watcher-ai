@@ -76,6 +76,7 @@
   }
 
   var token = null;
+  var currentUser = null;
   var selected = null;
   var sessionGen = 0;
   var resetting = false;
@@ -92,6 +93,60 @@
 
   function label(value) {
     return Object.hasOwn(labels, value) ? labels[value] : value;
+  }
+
+  // Server-enforced transitions (investigation.py ALERT_TRANSITIONS).
+  // The select offers only these targets; "reopened" appears solely from
+  // "resolved". Order follows the screen-information design table.
+  const transitions = {
+    open: ["assigned", "investigating", "resolved"],
+    assigned: ["investigating", "resolved", "open"],
+    investigating: ["resolved", "assigned", "open"],
+    resolved: ["reopened"],
+    reopened: ["assigned", "investigating", "resolved"]
+  };
+
+  function transitionLabel(from, to) {
+    return to === "open" && from !== "open" ? "신규로 되돌리기" : label(to);
+  }
+
+  // Assignee / changer display. The signed-in user is marked "(나)" so
+  // "my turn" is visible without comparing names by eye.
+  function personLabel(name, emptyText) {
+    if (!name) return emptyText;
+    return name === currentUser ? name + " (나)" : name;
+  }
+
+  function lastChangeText(history) {
+    if (!history.length) return "마지막 변경 기록 없음";
+    const last = history[history.length - 1];
+    const at = last.at ? " · " + String(last.at).replace("T", " ")
+      .replace("+00:00", " UTC") : "";
+    return "마지막 변경 " + personLabel(last.by, "변경자 미상") + at;
+  }
+
+  function currentSummary(alert, history) {
+    return "현재: " + label(alert.state) + " · 담당자 " +
+      personLabel(alert.assignee, "없음") + " · " + lastChangeText(history);
+  }
+
+  function populateTransitions(alert) {
+    const select = $("triage-status");
+    const keep = textNode("option",
+      "상태 변경 없음 (현재: " + label(alert.state) + ")");
+    keep.value = "";
+    const options = [keep];
+    for (const target of transitions[alert.state] || []) {
+      const option = textNode("option", transitionLabel(alert.state, target));
+      option.value = target;
+      options.push(option);
+    }
+    select.replaceChildren(...options);
+    select.value = "";
+  }
+
+  function effectiveStatus() {
+    return $("triage-status").value || (selected && selected.state);
   }
 
   let view = "alerts";
@@ -415,6 +470,7 @@
     // scope, so clear them. A write 403 (e.g. triage without the assigner
     // role) must keep the list and detail the user is working on.
     if (response.status === 403 && (options.method || "GET").toUpperCase() === "GET") {
+      clearReviews();
       clearDetail();
       $("alert-rows").replaceChildren();
       $("alert-count").textContent = "—";
@@ -451,7 +507,73 @@
     $("detail").appendChild(empty);
   }
 
+  let reviewRevision = 0;
+  function clearReviews() {
+    reviewRevision++;
+    const root = $("review-results");
+    if (root) root.replaceChildren();
+  }
+
+  async function showReviews(decision) {
+    clearReviews();
+    const revision = reviewRevision;
+    const root = $("review-results");
+    try {
+      if (decision) await api("/api/v2/feedback", {
+        method: "POST", headers: authHeaders({"Content-Type": "application/json"}),
+        body: JSON.stringify(decision)
+      });
+      if (revision !== reviewRevision) return;
+      const report = await api("/api/v2/feedback", {headers: authHeaders()});
+      if (revision !== reviewRevision) return;
+      function link(item, title) {
+        const b = textNode("button", title);
+        b.type = "button";
+        b.onclick = () => openAlert(item.alert_id, item.scope_id);
+        root.appendChild(b);
+      }
+      root.appendChild(textNode("h3", "승인된 유사 경보 묶음 · " + report.groups.length + "개"));
+      for (const group of report.groups) {
+        root.appendChild(textNode("p", (group.priority ? "우선 검토" : "승인 예외 참고") +
+          " · " + group.host + " · " + group.command + " · " + group.alert_ids.length + "건"));
+        group.alert_ids.forEach((alert_id, i) => link({alert_id, scope_id: group.scope_id}, "경보 " + (i+1)));
+      }
+      root.appendChild(textNode("h3", "규칙 적중 경보 중 정상 확정 비율"));
+      root.appendChild(textNode("p", "현재 조회 가능한 전체 적중 경보 기준입니다. 미해결도 분모에 포함하며 승인 여부와 별도로 집계합니다."));
+      for (const r of report.rates) {
+        const name = /^POL-\d{3}$/.test(r.rule) && policy[Number(r.rule.slice(4))];
+        root.appendChild(textNode("p", r.scope_id + " · " + (name || "정책 규칙") +
+          " (" + r.rule + " / " + r.rule_version + ") · " + r.normal + "/" + r.total +
+          "건 · " + (100*r.normal/r.total).toFixed(1) + "%"));
+      }
+      root.appendChild(textNode("h3", "판단 검토 · " + report.candidates.length + "건"));
+      for (const c of report.candidates) {
+        const status = {pending:"검토 대기", approved:"승인", rejected:"반려", expired:"적용 종료"};
+        root.appendChild(textNode("p", (c.feedback === "normal" ? "정상 · 예외 제안" : "비정상 · 우선 검토 제안") +
+          " · " + c.scope_id + " · " + c.host + " · " + (c.command || "명령 기록 없음") +
+          " · 제안 " + c.proposer + " · " + status[c.decision] +
+          (c.reviewer ? " · 검토 " + c.reviewer + " " + c.reviewed_at : "") +
+          (c.evidence_count > 1 ? " · 복수 근거로 묶음 제외" : "")));
+        link(c, "근거 확인");
+        if (!c.can_review) continue;
+        for (const result of ["approved", "rejected"]) {
+          const btn = textNode("button", status[result]);
+          btn.type = "button";
+          btn.onclick = () => {
+            const {alert_id, scope_id, version, evidence_key} = c;
+            showReviews({alert_id, scope_id, version, evidence_key, decision: result});
+          };
+          root.appendChild(btn);
+        }
+      }
+    } catch (err) {
+      if (revision === reviewRevision && !ignoreFailure(err))
+        root.textContent = errorText(err, "검토 결과를 확인할 수 없습니다. 목록을 다시 조회하세요.");
+    }
+  }
+
   function clearSessionUi() {
+    clearReviews();
     token = null;
     offset = 0;
     listId++;
@@ -470,7 +592,9 @@
     $("filter-score").value = "";
     $("filter-sort").value = "recent";
     $("triage-notes").value = "";
-    $("triage-status").value = "open";
+    currentUser = null;
+    $("triage-status").replaceChildren();
+    $("triage-current").textContent = "";
     clearDetail();
     showApp(false);
   }
@@ -528,7 +652,8 @@
       $("triage-notes").value = "";
       clearDetail();
       var me = await api("/api/v2/auth/me", { headers: authHeaders() });
-      $("who").textContent = me.username;
+      currentUser = me.username;
+      $("who").textContent = me.username + " (" + me.roles.join(", ") + ")";
       scopes = me.scopes || [];
       $("scope-column").hidden = scopes.length < 2;
       for (const scope of ["", ...scopes]) {
@@ -608,6 +733,7 @@
       tr.appendChild(textNode("td", label(item.severity)));
       tr.appendChild(textNode("td", label(item.state) + (item.reopen_count ? " · 재개 " + item.reopen_count + "회" : "")));
       tr.appendChild(textNode("td", (item.rule_ids || []).map(ruleName).join(", ") || "적중 기록 없음"));
+      tr.appendChild(textNode("td", personLabel(item.assignee, "담당자 없음")));
       if (scopes.length > 1) tr.appendChild(textNode("td", String(item.scope_id)));
       var action = document.createElement("td");
       var button = document.createElement("button");
@@ -692,7 +818,7 @@
 
   function updateResolution() {
     $("assignment-target").hidden = $("triage-status").value !== "assigned";
-    const resolving = $("triage-status").value === "resolved";
+    const resolving = effectiveStatus() === "resolved";
     const closing = resolving && selected && Object.keys(selected.case_versions || {}).length > 0;
     $("resolution").hidden = !resolving;
     $("conclusion-field").hidden = !closing;
@@ -707,6 +833,9 @@
     root.replaceChildren();
     root.appendChild(textNode("h2", "경보 상세 · 최고 점수 " + scorePercent(alert.score)));
     root.appendChild(textNode("p", "심각도 " + label(alert.severity) + " · 상태 " + label(alert.state)));
+    const history = alert.history || [];
+    root.appendChild(textNode("p", currentSummary(alert, history)));
+    $("triage-current").textContent = currentSummary(alert, history);
     const related = [];
     const ordered = [...(alert.evidence || [])].reverse().sort((a, b) =>
       (b.detection.score ?? -1) - (a.detection.score ?? -1));
@@ -763,7 +892,6 @@
       if (index === 0) root.appendChild(block);
       else related.push(block);
     });
-    const history = alert.history || [];
     const reopened = history.filter(h => h.state === "reopened" ||
       (h.previous === "resolved" && h.state === "investigating")).length;
     root.appendChild(textNode("h3", "처리 이력 · 기록 시작 이후 재개 " + reopened + "회"));
@@ -772,7 +900,7 @@
       const feedback = h.feedback === "normal" ? " · 정상 (예외 검토 후보)" :
         h.feedback === "abnormal" ? " · 비정상 (유사 경보 검토 후보)" : "";
       root.appendChild(textNode("p", timestamp(h.at) +
-        " · " + (h.by || "담당자 미상") + " · " + label(h.previous) + " → " + label(h.state) + feedback));
+        " · " + personLabel(h.by, "변경자 미상") + " · " + label(h.previous) + " → " + label(h.state) + feedback));
     });
     if (Object.keys(alert.case_versions || {}).length) root.appendChild(textNode("p", "진행 중인 사건 있음"));
     if (alert.notes) {
@@ -829,7 +957,7 @@
       option.value = name;
       $("investigator").appendChild(option);
     }
-    $("triage-status").value = alert.state;
+    populateTransitions(alert);
     $("feedback").value = "";
     $("case-conclusion").value = "";
     updateResolution();
@@ -843,7 +971,7 @@
       setStatus("서버가 통합 처리를 지원하지 않습니다. API 버전을 확인하세요.", true);
       return;
     }
-    if ($("triage-status").value === "resolved" && Object.keys(selected.case_versions).length > 1) {
+    if (effectiveStatus() === "resolved" && Object.keys(selected.case_versions).length > 1) {
       setStatus("진행 중인 사건이 여러 건입니다. 각 사건에서 결론을 등록하세요.", true);
       return;
     }
@@ -862,11 +990,12 @@
           case_versions: selected.case_versions,
           conclusion: $("case-conclusion").required ? $("case-conclusion").value : null,
           feedback: $("resolution").hidden ? null : $("feedback").value || null,
-          status: $("triage-status").value,
+          status: effectiveStatus(),
           notes: $("triage-notes").value
         })
       });
       if (id !== detailId) return;
+      clearReviews();
       selected = updated;
       renderDetail(selected);
       await refreshAlerts();
@@ -878,6 +1007,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
+    if ($("review-refresh")) $("review-refresh").onclick = () => showReviews();
     $("login-form").addEventListener("submit", login);
     $("logout").addEventListener("click", logout);
     $("request").addEventListener("submit", submitRequest);

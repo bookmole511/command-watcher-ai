@@ -5,10 +5,27 @@
 루프백 통신만 허용한다. 모델 자동 다운로드와 원격 대체 공급자는 사용하지 않는다.
 
 프로젝트 .env에 llama-server.env.example의 설정을 병합한다. 서버와 Watcher는 각각 프로세스
-한 개만 실행한다. 생성 슬롯과 Watcher 동시 생성 수는 각각 1이다. 예시는 아래와 같다.
+한 개만 실행한다. 생성 슬롯과 Watcher 동시 생성 수는 각각 1이다.
+
+승인 모델 이름의 단일 원본은 프로젝트 `.env`의 `WATCHER_LLM_MODEL_ID`다.
+llama-server의 `--alias`에는 같은 값을 그대로 넘긴다(별칭을 따로 적지 않는다).
+Detector의 `CAD_LLM_MODEL_ID`도 같은 값이어야 하며, 웹 사용 테스트 통합
+세팅(docs `setup_web_env.sh`)은 `APPROVED_LLM_MODEL_ID` 하나로 양쪽 `.env`를
+기록하고 서버 `/v1/models` 이름과 대조한다.
 
 ```sh
-/opt/llama/llama-server -m /opt/models/approved.gguf --alias approved-cpu -ngl 0 -np 1 --host 127.0.0.1 --port 8080
+cd ~/command-watcher-ai
+set -a; . ./.env; set +a
+: "${WATCHER_LLM_MODEL_ID:?WATCHER_LLM_MODEL_ID가 .env에 없습니다}"
+/opt/llama/llama-server -m /opt/models/approved.gguf --alias "$WATCHER_LLM_MODEL_ID" -ngl 0 -np 1 --host 127.0.0.1 --port 8080
+```
+
+기동 후 다른 터미널에서 이름이 일치하는지 확인한다. `data[].id`가
+`WATCHER_LLM_MODEL_ID`와 다르면 설명 요청이 모델 불일치로 실패하므로,
+`--alias`를 고쳐 재기동한다.
+
+```sh
+curl -s http://127.0.0.1:8080/v1/models
 ```
 
 다른 터미널에서 프로젝트 루트의 `.venv/bin/python main.py`를 실행한다.

@@ -238,7 +238,8 @@ class StaticConsoleTests(TestCase):
     def test_alert_list_host_command_columns(self):
         self.assertIn(
             "<tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th>"
-            "<th>심각도</th><th>상태</th><th>적중 규칙</th><th id=\"scope-column\" hidden>범위</th><th>근거</th></tr>", self.html)
+            "<th>심각도</th><th>상태</th><th>적중 규칙</th><th>담당자</th><th id=\"scope-column\" hidden>범위</th><th>근거</th></tr>", self.html)
+        self.assertIn("personLabel(item.assignee", self.js)
         self.assertIn("item.host_id", self.js)
         self.assertIn("item.command", self.js)
         self.assertIn("item.occurred_at", self.js)
@@ -471,3 +472,137 @@ class FullCommandRenderingTests(TestCase):
     def test_args_quoted_and_text_only(self):
         self.assertIn("quoteArg", self.js)
         self.assertNotIn("innerHTML", self.js.split("function fullCommand")[1].split("function renderDetail")[0])
+
+
+@skipUnless(__import__("shutil").which("node"), "node required for JS behavior test")
+class TriageTransitionAndAssigneeTests(TestCase):
+    """Items 9+10: the state select offers only server-allowed transitions
+    (reopened only from resolved), and assignee / last changer are shown
+    with the signed-in user marked "(나)"."""
+
+    HARNESS = r"""
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[2], "utf8");
+class El {
+  constructor(tag) {
+    this.tag = tag; this.children = []; this._text = ""; this.value = "";
+    this.hidden = false; this.disabled = false; this.dataset = {};
+    this.classList = {toggle() {}, add() {}, remove() {}};
+  }
+  appendChild(child) { this.children.push(child); return child; }
+  replaceChildren(...children) { this.children = children; this._text = ""; }
+  set textContent(value) { this._text = value == null ? "" : String(value); this.children = []; }
+  get textContent() {
+    return this._text + this.children.map(child => child.textContent).join(" ");
+  }
+  addEventListener(event, fn) { this["on_" + event] = fn; }
+  setAttribute() {}
+  reset() {}
+  focus() {}
+}
+const flush = async () => { for (let i = 0; i < 5; i++)
+  await new Promise(resolve => setImmediate(resolve)); };
+async function run(state, history) {
+  const elements = {};
+  let domReady = null;
+  global.document = {
+    getElementById(id) { return elements[id] || (elements[id] = new El("div")); },
+    createElement(tag) { return new El(tag); },
+    querySelectorAll() { return []; },
+    addEventListener(event, fn) { if (event === "DOMContentLoaded") domReady = fn; }
+  };
+  const item = assignee => ({alert_id: "al-1", scope_id: "s1", host_id: "h1",
+    command: "id", occurred_at: "2026-12-29T00:00:00+00:00", score: 0.9,
+    severity: "High", state, assignee});
+  global.fetch = async path => {
+    let body;
+    if (path.includes("/auth/login")) body = {access_token: "t"};
+    else if (path.includes("/auth/me")) body = {username: "alice", roles: ["assigner"]};
+    else if (path.includes("/alerts?")) body = {items: [item("alice"), item(null)], total: 2};
+    else body = {alert_id: "al-1", scope_id: "s1", severity: "High", state,
+      assignee: "bob", version: 3, notes: "", score: 0.9, history,
+      case_versions: {}, evidence: []};
+    return {ok: true, status: 200, json: async () => body};
+  };
+  eval(source);
+  domReady();
+  document.getElementById("username").value = "alice";
+  document.getElementById("password").value = "pw";
+  await document.getElementById("login-form").on_submit({preventDefault() {}});
+  await flush();
+  const list = document.getElementById("alert-rows").textContent;
+  const row = document.getElementById("alert-rows").children[0];
+  row.children[row.children.length - 1].children[0].on_click();
+  await flush();
+  const select = document.getElementById("triage-status");
+  return {list,
+    options: select.children.map(o => [o.value, o.textContent]),
+    current: document.getElementById("triage-current").textContent,
+    detail: document.getElementById("detail").textContent};
+}
+(async () => {
+  const history = [
+    {previous: "open", state: "assigned", by: "alice",
+     at: "2026-12-29T01:02:03+00:00", feedback: null},
+    {previous: "assigned", state: "investigating", by: "bob",
+     at: "2026-12-29T02:03:04+00:00", feedback: null}];
+  const out = {};
+  for (const state of ["open", "assigned", "investigating", "resolved", "reopened"])
+    out[state] = await run(state, history);
+  out.no_history = await run("open", []);
+  console.log(JSON.stringify(out));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".js", delete=False, encoding="utf-8") as harness:
+            harness.write(cls.HARNESS)
+            harness_path = harness.name
+        try:
+            result = subprocess.run(
+                ["node", harness_path, "src/api/static/app.js"],
+                capture_output=True, text=True, timeout=60)
+        finally:
+            Path(harness_path).unlink(missing_ok=True)
+        if result.returncode != 0:
+            raise AssertionError("node harness failed: " + result.stderr)
+        cls.out = json.loads(result.stdout)
+
+    def test_only_allowed_transitions_offered(self):
+        expected = {
+            "open": ["assigned", "investigating", "resolved"],
+            "assigned": ["investigating", "resolved", "open"],
+            "investigating": ["resolved", "assigned", "open"],
+            "resolved": ["reopened"],
+            "reopened": ["assigned", "investigating", "resolved"],
+        }
+        for state, targets in expected.items():
+            values = [value for value, _ in self.out[state]["options"]]
+            self.assertEqual(values, [""] + targets, state)
+
+    def test_reopened_only_from_resolved_and_return_label(self):
+        for state in ("open", "assigned", "investigating", "reopened"):
+            values = [value for value, _ in self.out[state]["options"]]
+            self.assertNotIn("reopened", values, state)
+        texts = [text for _, text in self.out["assigned"]["options"]]
+        self.assertIn("신규로 되돌리기", texts)
+        self.assertIn("상태 변경 없음", texts[0])
+
+    def test_assignee_and_last_changer_with_self_marked(self):
+        result = self.out["investigating"]
+        self.assertIn("alice (나)", result["list"])       # own assignment
+        self.assertIn("담당자 없음", result["list"])        # unassigned
+        self.assertIn("담당자 bob", result["current"])     # other assignee
+        self.assertIn("마지막 변경 bob", result["current"])
+        self.assertIn("2026-12-29 02:03:04 UTC", result["current"])
+        self.assertIn("담당자 bob", result["detail"])
+        self.assertIn("alice (나)", result["detail"])      # own history entry
+
+    def test_no_history_says_so(self):
+        self.assertIn("마지막 변경 기록 없음", self.out["no_history"]["current"])

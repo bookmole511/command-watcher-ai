@@ -105,6 +105,16 @@ case_evidence = Table("watcher_case_evidence", auth_metadata,
     UniqueConstraint("scope_id", "case_id", "detection_id", name="uq_watcher_case_detection"),
     Index("ix_watcher_case_evidence_case", "scope_id", "case_id", "timeline_order"),
     **OPTIONS)
+feedback_reviews = Table("watcher_feedback_reviews", auth_metadata,
+    Column("scope_id", String(128), primary_key=True),
+    Column("alert_id", String(128), primary_key=True),
+    Column("version", Integer, primary_key=True),
+    Column("reviewer", String(36), nullable=False),
+    Column("decision", String(12), nullable=False),
+    Column("evidence_key", String(64), nullable=False),
+    Column("reviewed_at", UTC_DT, nullable=False),
+    **OPTIONS)
+
 alert_history = Table("watcher_alert_history", auth_metadata,
     Column("scope_id", String(128), primary_key=True),
     Column("alert_id", String(128), primary_key=True),
