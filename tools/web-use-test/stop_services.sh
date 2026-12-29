@@ -2,6 +2,16 @@
 # Watcher만 중지. uvicorn 자식까지 포트 8000 해제 여부로 확인.
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WAT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+mkdir -p "$SCRIPT_DIR/logs"
+# 종료 전 마지막 색인: 마지막 실행 이후 들어온 이벤트까지 반영한다.
+# 실패해도 종료는 막지 않되 크게 알린다.
+echo "조사 인덱스 최종 실행 중 (종료 전 반영)..."
+if ( cd "$WAT" && .venv/bin/python -m src.access.index_worker ) >> "$SCRIPT_DIR/logs/index.log" 2>&1; then
+  echo "조사 인덱스 완료: $(tail -1 "$SCRIPT_DIR/logs/index.log")"
+else
+  echo "경고: 조사 인덱스 실패 — 의미 검색 색인이 최신이 아닐 수 있습니다. 로그: logs/index.log" >&2
+fi
 pidfile="$SCRIPT_DIR/run/watcher.pid"
 if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
   kill "$(cat "$pidfile")" 2>/dev/null || true
