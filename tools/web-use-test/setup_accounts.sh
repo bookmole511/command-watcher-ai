@@ -43,5 +43,9 @@ create_user limited1 "$LIMITED1_PASSWORD"
 .venv/bin/python -m src.access.admin grant analyst1 --scope "$SCOPE" --role analyst      --all-hosts --all-actors || true
 .venv/bin/python -m src.access.admin grant admin1   --scope "$SCOPE" --role admin        --all-hosts --all-actors || true
 .venv/bin/python -m src.access.admin grant admin1   --scope "$SCOPE" --role investigator --all-hosts --all-actors || true
+# 경보 상태 변경(triage PATCH)은 assigner 역할이 필요합니다. 없으면 403이라
+# 웹 사용 테스트에서 상태 저장이 막히므로 두 계정 모두에 부여합니다.
+.venv/bin/python -m src.access.admin grant admin1   --scope "$SCOPE" --role assigner     --all-hosts --all-actors || true
+.venv/bin/python -m src.access.admin grant analyst1 --scope "$SCOPE" --role assigner     --all-hosts --all-actors || true
 .venv/bin/python -m src.access.admin grant limited1 --scope "$SCOPE" --role analyst      --host srv-web01 --all-actors || true
 echo "계정 준비 완료: analyst1 / admin1 / limited1 (비밀번호는 호출 측 accounts.txt 참고)"

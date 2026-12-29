@@ -34,6 +34,13 @@ class CaseCreateRequest(BaseModel):
     assignee: str | None = Field(default=None, max_length=128)
 
 
+class CasePatchRequest(BaseModel):
+    status: str | None = Field(default=None, max_length=16)
+    summary: str | None = Field(default=None, max_length=4096)
+    expected_version: int | None = Field(default=None, ge=1)
+    scope_id: str | None = Field(default=None, max_length=128)
+
+
 def investigation_for(request: Request) -> InvestigationRepository:
     store, identity = principal_for(request)
     return InvestigationRepository(store, identity, request.state.request_id)
@@ -174,11 +181,15 @@ def create_investigation_router():
                    host_id: str | None = Query(default=None, max_length=128),
                    actor_id: str | None = Query(default=None, max_length=128),
                    limit: int = Query(default=50, ge=1, le=200),
-                   offset: int = Query(default=0, ge=0, le=10000)):
+                   offset: int = Query(default=0, ge=0, le=10000),
+                   score_min: float | None = Query(default=None, ge=0, le=1),
+                   score_max: float | None = Query(default=None, ge=0, le=1),
+                   sort: str = Query(default="recent", max_length=16)):
         try:
             return investigation_for(request).list_alerts(
                 status=status, severity=severity, scope_id=scope_id,
-                host_id=host_id, actor_id=actor_id, limit=limit, offset=offset)
+                host_id=host_id, actor_id=actor_id, limit=limit, offset=offset,
+                score_min=score_min, score_max=score_max, sort=sort)
         except ValueError:
             raise AccessFailure("INVALID_REQUEST", 422) from None
 
@@ -222,5 +233,14 @@ def create_investigation_router():
     def case_detail(request: Request, case_id: str,
                     scope_id: str | None = Query(default=None, max_length=128)):
         return investigation_for(request).get_case(case_id, scope_id=scope_id)
+
+    @router.patch("/cases/{case_id}")
+    def case_patch(request: Request, case_id: str,
+                   raw: bytes = Depends(stream_limited_body)):
+        body = _json_model(raw, CasePatchRequest)
+        payload = investigation_for(request).patch_case(
+            case_id, status=body.status, summary=body.summary,
+            expected_version=body.expected_version, scope_id=body.scope_id)
+        return JSONResponse(content=payload, headers={"ETag": f'"{payload["version"]}"'})
 
     return router

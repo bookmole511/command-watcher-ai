@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import timezone
 import json
+import math
 import re
 from uuid import uuid4
 
@@ -33,6 +34,13 @@ ALERT_TRANSITIONS = {
     "reopened": frozenset({"assigned", "investigating", "resolved"}),
 }
 SEVERITIES = frozenset({"Low", "Medium", "High", "Critical"})
+CASE_STATUSES = frozenset({"open", "investigating", "closed"})
+CASE_TRANSITIONS = {
+    "open": frozenset({"investigating", "closed"}),
+    "investigating": frozenset({"closed", "open"}),
+    "closed": frozenset({"investigating"}),
+}
+ALERT_SORTS = frozenset({"recent", "score"})
 TRIAGE_ROLES = frozenset({"assigner"})
 CASE_WRITE_ROLES = frozenset({"investigator"})
 MAX_NOTES = 4096
@@ -81,6 +89,37 @@ def _public_detection(row):
     value = {key: row[key] for key in _DETECTION_PUBLIC}
     value["created_at"] = _iso(value["created_at"])
     return value
+
+
+def _masked_command(row):
+    """Full masked command for one event row, without duplicating argv.
+
+    ``command_redacted`` may already be the full command line (seed data:
+    "useradd -m bob" with argv ["useradd", "-m", "bob"]) or just the
+    command name; only join argv when it adds information.
+    """
+    raw = row.get("raw_text_redacted") if hasattr(row, "get") else None
+    if isinstance(raw, str) and raw:
+        return raw
+    argv = row.get("argv_redacted") if hasattr(row, "get") else None
+    if isinstance(argv, str):
+        try:
+            argv = json.loads(argv)
+        except ValueError:
+            argv = None
+    if not isinstance(argv, (list, tuple)):
+        argv = []
+    argv = [str(item) for item in argv if item is not None and str(item) != ""]
+    command = row.get("command_redacted") if hasattr(row, "get") else None
+    if not isinstance(command, str) or not command:
+        command = None
+    if argv and command == argv[0]:
+        return " ".join(argv)
+    if argv and command is not None and command.startswith(argv[0]):
+        return command
+    if command is not None:
+        return command
+    return " ".join(argv) if argv else None
 
 
 def _unavailable_explanation(error_code=None):
@@ -498,33 +537,130 @@ class InvestigationRepository:
             payload["evidence"] = self._evidence(conn, ctx, row["scope_id"], row["alert_id"], roles=roles)
         return payload
 
+    def _alert_summaries(self, conn, ctx, page_keys):
+        """Representative-evidence summary for one page of visible alerts.
+
+        Only the page's (scope_id, alert_id) pairs are queried, still under
+        the READ grant terms. The representative detection is the
+        highest-score one, ties broken by latest occurred_at.
+        """
+        if not page_keys:
+            return {}
+        pairs = or_(*[and_(alert_events.c.scope_id == scope,
+                           alert_events.c.alert_id == alert_id)
+                      for scope, alert_id in page_keys])
+        rows = conn.execute(
+            select(alert_events.c.scope_id, alert_events.c.alert_id,
+                   detections.c.score, events.c.host_id,
+                   events.c.command_redacted, events.c.argv_redacted,
+                   events.c.raw_text_redacted, events.c.occurred_at)
+            .select_from(alert_events.join(
+                detections, and_(detections.c.scope_id == alert_events.c.scope_id,
+                                 detections.c.detection_id == alert_events.c.detection_id)
+            ).join(
+                events, and_(events.c.scope_id == detections.c.scope_id,
+                             events.c.event_id == detections.c.event_id)
+            )).where(pairs, _grant_terms(ctx, READ_ROLES))
+        ).mappings().all()
+        best = {}
+        for row in rows:
+            key = (row["scope_id"], row["alert_id"])
+            rank = (row["score"] if row["score"] is not None else float("-inf"),
+                    row["occurred_at"])
+            if key not in best or rank > best[key][0]:
+                best[key] = (rank, row)
+        return {key: {"host_id": row["host_id"],
+                      "command": _masked_command(row),
+                      "occurred_at": _iso(row["occurred_at"])}
+                for key, (_rank, row) in best.items()}
+
     def list_alerts(self, *, status=None, severity=None, scope_id=None, host_id=None,
-                    actor_id=None, limit=50, offset=0):
-        if not isinstance(limit, int) or not 1 <= limit <= 200:
+                    actor_id=None, limit=50, offset=0, score_min=None, score_max=None,
+                    sort="recent"):
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
             raise ValueError("Invalid limit")
-        if not isinstance(offset, int) or offset < 0 or offset > 10000:
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or offset > 10000:
             raise ValueError("Invalid offset")
         if status is not None and status not in ALERT_STATES:
             raise ValueError("Invalid status")
         if severity is not None and severity not in SEVERITIES:
             raise ValueError("Invalid severity")
+        for bound in (score_min, score_max):
+            if bound is not None and (isinstance(bound, bool)
+                                      or not isinstance(bound, (int, float))
+                                      or not math.isfinite(bound)
+                                      or not 0 <= bound <= 1):
+                raise ValueError("Invalid score bound")
+        if score_min is not None and score_max is not None and score_min > score_max:
+            raise ValueError("Invalid score range")
+        if sort not in ALERT_SORTS:
+            raise ValueError("Invalid sort")
 
         def read(conn, ctx):
             visible = self._visible_alert_ids(
                 ctx, roles=READ_ROLES, scope_id=scope_id, host_id=host_id, actor_id=actor_id
             ).subquery()
-            source = alerts.join(visible, and_(alerts.c.scope_id == visible.c.scope_id,
-                                               alerts.c.alert_id == visible.c.alert_id))
+            # Alert score = max detection score among linked detections.
+            # The aggregate is joined to the already-authorized visible set
+            # (every linked event of a visible alert is grant-covered), and
+            # filtering/sorting happen in SQL before pagination.
+            # A second copy of the visible set: one subquery object cannot
+            # be joined twice under a single alias.
+            visible_for_agg = self._visible_alert_ids(
+                ctx, roles=READ_ROLES, scope_id=scope_id, host_id=host_id, actor_id=actor_id
+            ).subquery()
+            score_agg = (
+                select(alert_events.c.scope_id, alert_events.c.alert_id,
+                       func.max(detections.c.score).label("score"))
+                .select_from(alert_events.join(
+                    detections, and_(detections.c.scope_id == alert_events.c.scope_id,
+                                     detections.c.detection_id == alert_events.c.detection_id)
+                ).join(
+                    visible_for_agg,
+                    and_(visible_for_agg.c.scope_id == alert_events.c.scope_id,
+                         visible_for_agg.c.alert_id == alert_events.c.alert_id)
+                )).group_by(alert_events.c.scope_id, alert_events.c.alert_id)
+            ).subquery()
+            source = alerts.join(
+                visible, and_(alerts.c.scope_id == visible.c.scope_id,
+                              alerts.c.alert_id == visible.c.alert_id)
+            ).outerjoin(
+                score_agg, and_(alerts.c.scope_id == score_agg.c.scope_id,
+                                alerts.c.alert_id == score_agg.c.alert_id))
             cond = []
             if status is not None:
                 cond.append(alerts.c.state == status)
             if severity is not None:
                 cond.append(alerts.c.severity == severity)
+            if score_min is not None:
+                cond.append(score_agg.c.score >= score_min)
+            if score_max is not None:
+                cond.append(score_agg.c.score <= score_max)
+            if sort == "score":
+                order = (score_agg.c.score.is_(None).asc(), score_agg.c.score.desc(),
+                         alerts.c.created_at.desc(), alerts.c.alert_id.desc(),
+                         alerts.c.scope_id)
+            else:
+                order = (alerts.c.created_at.desc(), alerts.c.alert_id.desc(),
+                         alerts.c.scope_id)
             total = conn.scalar(select(func.count()).select_from(source).where(*cond))
-            rows = conn.execute(select(alerts).select_from(source).where(*cond).order_by(
-                alerts.c.created_at.desc(), alerts.c.alert_id.desc(), alerts.c.scope_id
-            ).limit(limit).offset(offset)).mappings().all()
-            return {"items": [self._alert_public(conn, ctx, row, roles=READ_ROLES) for row in rows],
+            rows = conn.execute(
+                select(alerts, score_agg.c.score.label("alert_score"))
+                .select_from(source).where(*cond).order_by(*order)
+                .limit(limit).offset(offset)).mappings().all()
+            summaries = self._alert_summaries(
+                conn, ctx, [(row["scope_id"], row["alert_id"]) for row in rows])
+            items = []
+            for row in rows:
+                item = self._alert_public(conn, ctx, row, roles=READ_ROLES)
+                summary = summaries.get((row["scope_id"], row["alert_id"]), {})
+                item["score"] = (None if row["alert_score"] is None
+                                 else float(row["alert_score"]))
+                item["host_id"] = summary.get("host_id")
+                item["command"] = summary.get("command")
+                item["occurred_at"] = summary.get("occurred_at")
+                items.append(item)
+            return {"items": items,
                     "total": int(total or 0), "limit": limit, "offset": offset}
         return self._run("alerts.list", read, roles=READ_ROLES, filters=(scope_id, host_id, actor_id))
 
@@ -742,14 +878,146 @@ class InvestigationRepository:
                         reason="alert_registration", snapshot=snapshot, created_at=now))
                 except IntegrityError:
                     raise AccessFailure("INVALID_REQUEST", 422) from None
+            # Registering a case starts investigation of its alert. The
+            # snapshot above keeps the pre-sync state (point-in-time copy);
+            # an already-investigating/resolved alert is left untouched.
+            alert_state = row["state"]
+            alert_version = int(row["lock_version"])
+            if alert_state in ("open", "assigned", "reopened"):
+                changed = conn.execute(update(alerts).where(
+                    alerts.c.scope_id == row["scope_id"],
+                    alerts.c.alert_id == row["alert_id"],
+                    alerts.c.lock_version == alert_version,
+                ).values(state="investigating", lock_version=alert_version + 1,
+                         updated_at=now))
+                if changed.rowcount != 1:
+                    return _PRECONDITION
+                alert_state = "investigating"
+                alert_version += 1
             self._store.audit(conn, operation="cases.create", outcome="success", reason=None,
                               request_id=self._request_id, user_id=ctx.user_id)
             case_row = conn.execute(select(cases).where(cases.c.case_id == case_id)).mappings().one()
             evidence_rows = conn.execute(select(case_evidence).where(
                 case_evidence.c.case_id == case_id).order_by(case_evidence.c.timeline_order)
             ).mappings().all()
-            return self._case_public(conn, case_row, evidence_rows)
+            payload = self._case_public(conn, case_row, evidence_rows)
+            payload["alert_state"] = alert_state
+            payload["alert_version"] = alert_version
+            return payload
         return self._run("cases.create", write, roles=READ_ROLES, require_roles=CASE_WRITE_ROLES)
+
+    def patch_case(self, case_id, *, status=None, summary=None,
+                   expected_version=None, scope_id=None):
+        if not isinstance(case_id, str) or not 1 <= len(case_id) <= 36:
+            def deny(conn, ctx):
+                return _MISSING
+            return self._run("cases.update", deny, roles=READ_ROLES,
+                             require_roles=CASE_WRITE_ROLES)
+        if status is not None and status not in CASE_STATUSES:
+            raise AccessFailure("INVALID_REQUEST", 422)
+        if summary is not None and (not isinstance(summary, str)
+                                    or len(summary) > MAX_SUMMARY):
+            raise AccessFailure("INVALID_REQUEST", 422)
+        if expected_version is not None and (
+                isinstance(expected_version, bool)
+                or not isinstance(expected_version, int) or expected_version < 1):
+            raise AccessFailure("INVALID_REQUEST", 422)
+        if status is None and summary is None:
+            raise AccessFailure("INVALID_REQUEST", 422)
+
+        def write(conn, ctx):
+            stmt = select(cases).where(cases.c.case_id == case_id)
+            if scope_id is not None:
+                stmt = stmt.where(cases.c.scope_id == scope_id)
+            rows = conn.execute(stmt.with_for_update()).mappings().all()
+            if len(rows) != 1:
+                return _MISSING
+            case_row = rows[0]
+            evidence_rows = self._case_visible(conn, ctx, case_row)
+            if evidence_rows is None:
+                return _MISSING
+            # Writing requires investigator coverage of every evidence
+            # event, mirroring create_case's write-role check on the alert.
+            event_ids = [item["event_id"] for item in evidence_rows]
+            linked_events = conn.execute(select(
+                events.c.scope_id, events.c.host_id, events.c.actor_id).where(
+                events.c.scope_id == case_row["scope_id"],
+                events.c.event_id.in_(event_ids))).mappings().all()
+            if len(linked_events) != len(set(event_ids)):
+                return _MISSING
+            if not self._covers_all_events(ctx, linked_events, CASE_WRITE_ROLES):
+                return _DENIED
+            current_status = case_row["status"]
+            current_version = int(case_row["version"])
+            same_status = status is not None and status == current_status
+            # A same-status repeat is idempotent, so a stale
+            # expected_version from the original request does not fail it.
+            if (expected_version is not None
+                    and expected_version != current_version and not same_status):
+                return _PRECONDITION
+            if (status is not None and not same_status
+                    and status not in CASE_TRANSITIONS.get(current_status, frozenset())):
+                raise AccessFailure("INVALID_REQUEST", 422)
+            next_status = current_status if status is None else status
+            next_summary = case_row["summary"] if summary is None else summary
+            changed = (next_status != current_status
+                       or next_summary != case_row["summary"])
+            now = self._store.now(conn)
+            if changed:
+                updated = conn.execute(update(cases).where(
+                    cases.c.scope_id == case_row["scope_id"],
+                    cases.c.case_id == case_row["case_id"],
+                    cases.c.version == current_version,
+                ).values(status=next_status, summary=next_summary,
+                         version=current_version + 1, updated_at=now))
+                if updated.rowcount != 1:
+                    return _PRECONDITION
+            # Alert sync only on an actual status transition: closing a
+            # case resolves its alerts, reopening (closed -> investigating)
+            # moves resolved alerts back to investigating. Missing alerts
+            # are skipped; alerts outside the case scope are never touched.
+            alert_target = None
+            if next_status != current_status and next_status == "closed":
+                alert_target = ("resolved", None)
+            elif current_status == "closed" and next_status == "investigating":
+                alert_target = ("investigating", "resolved")
+            alert_states = []
+            alert_ids = sorted({item["alert_id"] for item in evidence_rows
+                                if item["alert_id"]})
+            for alert_id in alert_ids:
+                alert_row = conn.execute(select(alerts).where(
+                    alerts.c.scope_id == case_row["scope_id"],
+                    alerts.c.alert_id == alert_id,
+                ).with_for_update()).mappings().one_or_none()
+                if alert_row is None:
+                    continue
+                state = alert_row["state"]
+                version = int(alert_row["lock_version"])
+                if alert_target is not None:
+                    target, only_from = alert_target
+                    if state != target and (only_from is None or state == only_from):
+                        moved = conn.execute(update(alerts).where(
+                            alerts.c.scope_id == case_row["scope_id"],
+                            alerts.c.alert_id == alert_id,
+                            alerts.c.lock_version == version,
+                        ).values(state=target, lock_version=version + 1,
+                                 updated_at=now))
+                        if moved.rowcount != 1:
+                            return _PRECONDITION
+                        state, version = target, version + 1
+                alert_states.append({"alert_id": alert_id, "state": state,
+                                     "version": version})
+            self._store.audit(conn, operation="cases.update", outcome="success",
+                              reason=None, request_id=self._request_id,
+                              user_id=ctx.user_id)
+            if changed:
+                case_row = conn.execute(select(cases).where(
+                    cases.c.case_id == case_id)).mappings().one()
+            payload = self._case_public(conn, case_row, evidence_rows)
+            payload["alert_states"] = alert_states
+            return payload
+        return self._run("cases.update", write, roles=READ_ROLES,
+                         require_roles=CASE_WRITE_ROLES)
 
     def _visible_case_filter(self, ctx, scope_id=None):
         scopes = sorted({g.scope_id for g in ctx.grants if g.role in READ_ROLES})

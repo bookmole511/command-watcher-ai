@@ -1,6 +1,7 @@
 (function () {
   var token = null;
   var selected = null;
+  var currentCaseId = null;
   var sessionGen = 0;
   var resetting = false;
   var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -232,7 +233,10 @@
       unauthorized.code = body && body.code;
       throw unauthorized;
     }
-    if (response.status === 403) {
+    // A read 403 means the visible list/detail may exceed the caller's
+    // scope, so clear them. A write 403 (e.g. triage without the assigner
+    // role) must keep the list and detail the user is working on.
+    if (response.status === 403 && (options.method || "GET").toUpperCase() === "GET") {
       clearDetail();
       $("alert-rows").replaceChildren();
       $("alert-count").textContent = "—";
@@ -257,7 +261,11 @@
   function clearDetail() {
     detailId++;
     selected = null;
+    currentCaseId = null;
     $("actions").hidden = true;
+    $("case-close-form").hidden = true;
+    $("case-close-id").textContent = "";
+    $("case-conclusion").value = "";
     $("case-summary").value = "";
     $("case-result").textContent = "";
     $("detail").replaceChildren();
@@ -279,6 +287,8 @@
     $("alert-count").textContent = "0";
     $("filter-status").value = "";
     $("filter-severity").value = "";
+    $("filter-score").value = "";
+    $("filter-sort").value = "recent";
     $("triage-notes").value = "";
     $("triage-status").value = "open";
     $("case-title").value = "";
@@ -302,6 +312,24 @@
 
   function ignoreFailure(err) {
     return err && (err.stale || err.status === 401);
+  }
+
+  // Korean, actionable error text. Server messages are shown only when they
+  // are already Korean; anything else falls back to the caller's message.
+  function errorText(err, fallback) {
+    if (err && err.status === 403) {
+      var text = "권한이 없습니다. 상태 변경은 assigner, 사건 등록은 investigator 역할이 필요합니다.";
+      return err.code ? text + " (" + err.code + ")" : text;
+    }
+    if (err && err.status === 412) return "경보가 변경됐습니다. 다시 불러오세요.";
+    if (err && err.status === 422) return "입력 형식을 확인하세요.";
+    if (err && err.message && /[가-힣]/.test(err.message)) return err.message;
+    return fallback;
+  }
+
+  function scorePercent(score) {
+    return typeof score === "number" && isFinite(score)
+      ? Math.round(score * 100) + "%" : "미상";
   }
 
   async function login(event) {
@@ -374,6 +402,9 @@
     $("prev").disabled = $("next").disabled = true;
     if ($("filter-status").value) params.set("status", $("filter-status").value);
     if ($("filter-severity").value) params.set("severity", $("filter-severity").value);
+    if ($("filter-score").value === "high") params.set("score_min", "0.6");
+    if ($("filter-score").value === "rule") params.set("score_max", "0.2999");
+    params.set("sort", $("filter-sort").value || "recent");
     var data = await api("/api/v2/alerts?" + params.toString(), { headers: authHeaders() });
     if (current !== listId) return;
     $("prev").disabled = offset === 0;
@@ -384,11 +415,13 @@
     $("alert-count").textContent = String(data.total);
     data.items.forEach(function (item) {
       var tr = document.createElement("tr");
-      tr.appendChild(textNode("td", item.scope_id));
-      tr.appendChild(textNode("td", item.alert_id));
+      tr.appendChild(textNode("td", item.host_id || "미상"));
+      tr.appendChild(textNode("td", item.command || ""));
+      tr.appendChild(textNode("td", item.occurred_at
+        ? String(item.occurred_at).slice(0, 16).replace("T", " ") + " UTC" : "미상"));
+      tr.appendChild(textNode("td", scorePercent(item.score)));
       tr.appendChild(textNode("td", label(item.severity)));
       tr.appendChild(textNode("td", label(item.state)));
-      tr.appendChild(textNode("td", item.version));
       var action = document.createElement("td");
       var button = document.createElement("button");
       button.type = "button";
@@ -414,8 +447,20 @@
       setStatus("경보를 불러왔습니다.");
     } catch (err) {
       if (ignoreFailure(err)) return;
-      setStatus("요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
+      setStatus(errorText(err, "경보를 불러오지 못했습니다. 잠시 후 다시 시도하세요."), true);
     }
+  }
+
+  // Re-fetch the open alert after a case write synced its state, without
+  // clearing the case forms the way openAlert/clearDetail would.
+  async function reloadDetail() {
+    if (!selected) return;
+    const id = detailId;
+    const detail = await api(alertUrl(selected.alert_id, selected.scope_id),
+      { headers: authHeaders() });
+    if (id !== detailId) return;
+    selected = detail;
+    renderDetail(selected);
   }
 
   function renderExplanation(explanation) {
@@ -461,6 +506,22 @@
       block.appendChild(textNode("p", "판정 " + detection.detection_id + " · " + detection.status + " · 세대 " + detection.generation));
       var hits = (item.rule_hits || []).map(function (hit) { return hit.rule_id; }).join(", ");
       block.appendChild(textNode("p", hits ? "규칙 " + hits : "일치 규칙 없음"));
+      // Score guidance from stored fields only; per-signal contributions
+      // are not stored, so no breakdown numbers are shown.
+      var score = detection.score;
+      block.appendChild(textNode("p",
+        "탐지 점수 " + scorePercent(score) + " · 임계값 60%"));
+      block.appendChild(textNode("p",
+        typeof score === "number" && score >= 0.6 ? "점수가 임계값을 넘어 경보" :
+        (item.rule_hits || []).length
+          ? "규칙 적중 강제 경보: 통계 점수는 낮아도 금지 규칙이라 경보입니다" :
+          "점수·규칙 외 근거를 확인하세요"));
+      block.appendChild(textNode("p",
+        "심각도는 적중 규칙의 위험 등급이라 점수와 따로 정해집니다"));
+      var missing = detection.missing_signals || [];
+      if (missing.length) {
+        block.appendChild(textNode("p", "누락 신호: " + missing.join(", ")));
+      }
       block.appendChild(renderExplanation(item.explanation));
       root.appendChild(block);
     });
@@ -493,7 +554,7 @@
       setStatus("상태를 저장했습니다.");
     } catch (err) {
       if (ignoreFailure(err)) return;
-      setStatus(err.status === 412 ? "경보가 변경됐습니다. 다시 불러오세요." : "요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
+      setStatus(errorText(err, "상태를 저장하지 못했습니다. 잠시 후 다시 시도하세요."), true);
     }
   }
 
@@ -513,11 +574,75 @@
         })
       });
       if (id !== detailId) return;
-      $("case-result").textContent = "사건 " + created.case_id + " · 근거 " + created.evidence.length + "건";
-      setStatus("사건을 등록했습니다.");
+      currentCaseId = created.case_id;
+      var result = "사건 " + created.case_id + " · 근거 " +
+        (created.evidence || []).length + "건";
+      if (created.alert_state) {
+        result += " · 경보 상태 " + label(created.alert_state) + "로 동기화됨";
+      }
+      $("case-result").textContent = result;
+      $("case-close-id").textContent = created.case_id;
+      $("case-conclusion").value = "";
+      // Registration synced the alert state server-side; show fresh
+      // detail/list, then reveal the conclusion form for this case.
+      var refreshFailed = false;
+      try {
+        await reloadDetail();
+        await refreshAlerts();
+      } catch (refreshErr) {
+        if (!ignoreFailure(refreshErr)) {
+          refreshFailed = true;
+          setStatus(errorText(refreshErr, "사건은 등록됐지만 목록을 새로고침하지 못했습니다."), true);
+        }
+      }
+      if (id !== detailId) return;
+      $("case-result").textContent = result;
+      $("case-close-form").hidden = false;
+      if (!refreshFailed) setStatus("사건을 등록했습니다.");
     } catch (err) {
       if (ignoreFailure(err)) return;
-      setStatus("요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
+      setStatus(errorText(err, "사건을 등록하지 못했습니다. 잠시 후 다시 시도하세요."), true);
+    }
+  }
+
+  async function closeCase(event) {
+    event.preventDefault();
+    if (!currentCaseId) return;
+    try {
+      const id = detailId;
+      var closed = await api("/api/v2/cases/" + encodeURIComponent(currentCaseId), {
+        method: "PATCH",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          status: "closed",
+          summary: $("case-conclusion").value
+        })
+      });
+      if (id !== detailId) return;
+      var states = (closed.alert_states || []).map(function (entry) {
+        return label(typeof entry === "string" ? entry : entry.state);
+      }).filter(Boolean);
+      var result = "사건 " + (closed.case_id || currentCaseId) + " 결론 등록 완료";
+      if (states.length) result += " · 경보 상태 " + states.join(", ");
+      currentCaseId = null;
+      $("case-close-form").hidden = true;
+      $("case-conclusion").value = "";
+      var refreshFailed = false;
+      try {
+        await reloadDetail();
+        await refreshAlerts();
+      } catch (refreshErr) {
+        if (!ignoreFailure(refreshErr)) {
+          refreshFailed = true;
+          setStatus(errorText(refreshErr, "결론은 등록됐지만 목록을 새로고침하지 못했습니다."), true);
+        }
+      }
+      if (id !== detailId) return;
+      $("case-result").textContent = result;
+      if (!refreshFailed) setStatus("사건 결론을 등록했습니다.");
+    } catch (err) {
+      if (ignoreFailure(err)) return;
+      setStatus(errorText(err, "사건 결론을 등록하지 못했습니다. 잠시 후 다시 시도하세요."), true);
     }
   }
 
@@ -536,11 +661,14 @@
       clearDetail();
       setStatus("");
       refreshAlerts().catch(function (err) {
-        if (!ignoreFailure(err)) setStatus("요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
+        if (!ignoreFailure(err)) {
+          setStatus(errorText(err, "경보 목록을 불러오지 못했습니다. 잠시 후 다시 시도하세요."), true);
+        }
       });
     }
     $("triage-form").addEventListener("submit", saveTriage);
     $("case-form").addEventListener("submit", registerCase);
+    $("case-close-form").addEventListener("submit", closeCase);
     clearSessionUi();
   });
 })();

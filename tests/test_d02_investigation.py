@@ -79,12 +79,12 @@ class D02InvestigationTests(unittest.TestCase):
             ingest_status="processed", exit_code=0))
 
     def _alert_bundle(self, conn, *, scope, event_id, detection_id, alert_id, publication,
-                      grouping, severity="High"):
+                      grouping, severity="High", score=0.91):
         if conn.scalar(select(detections.c.detection_id).where(
                 detections.c.scope_id == scope, detections.c.detection_id == detection_id)) is None:
             conn.execute(insert(detections).values(
                 scope_id=scope, detection_id=detection_id, event_id=event_id, generation="g-1",
-                rule_version="1", status="complete", score=0.91, decision="alert",
+                rule_version="1", status="complete", score=score, decision="alert",
                 rule_ids=["POL-020"], missing_signals=[], evidence_ids=[event_id],
                 created_at=NOW.replace(tzinfo=None)))
         existing = conn.scalar(select(alerts.c.alert_id).where(
@@ -519,7 +519,8 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertNotIn("delete(case_evidence)", source)
         self.assertNotIn("def update_case", source)
         self.assertNotIn("def delete_case", source)
-        self.assertNotIn('@router.patch("/cases', router)
+        # Status/summary PATCH exists, but it must never rewrite evidence.
+        self.assertIn('@router.patch("/cases/{case_id}")', router)
         self.assertNotIn('@router.delete("/cases', router)
         self.assertNotIn("evidence/{", router)
         evidence_id = case["evidence"][0]["evidence_id"]
@@ -695,6 +696,139 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertEqual(detail.status_code, 200, detail.text)
         hosts = {item["event"]["host_id"] for item in detail.json()["evidence"]}
         self.assertEqual(hosts, {"h1", "h2"})
+
+    def test_alert_list_score_filter_sort_and_summary_fields(self):
+        occurred = NOW.replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            self._event(conn, event_id="evt-low", scope="a", host="h1", actor="x",
+                        session="s-low", source="src-low", occurred=occurred)
+            self._alert_bundle(conn, scope="a", event_id="evt-low", detection_id="det-low",
+                               alert_id="al-low", publication="pub.evt-low.g-1",
+                               grouping="grp.evt-low", severity="Low", score=0.2)
+            # A second, higher-score detection sets the alert score (max)
+            # and the representative evidence for the summary fields.
+            conn.execute(insert(detections).values(
+                scope_id="a", detection_id="det-low-2", event_id="evt-low",
+                generation="g-2", rule_version="1", status="complete", score=0.35,
+                decision="alert", rule_ids=["POL-020"], missing_signals=[],
+                evidence_ids=["evt-low"], created_at=occurred))
+            conn.execute(insert(alert_events).values(
+                scope_id="a", alert_id="al-low", detection_id="det-low-2",
+                created_at=occurred))
+            conn.execute(update(events).where(
+                events.c.scope_id == "a", events.c.event_id == "evt-low").values(
+                raw_text_redacted="useradd -m bob --masked"))
+        headers = self.headers(self.login())
+        listed = self.client.get("/api/v2/alerts?sort=score", headers=headers)
+        self.assertEqual(listed.status_code, 200, listed.text)
+        items = listed.json()["items"]
+        self.assertEqual([item["alert_id"] for item in items], ["al-dup", "al-low"])
+        self.assertEqual([item["score"] for item in items], [0.91, 0.35])
+        self.assertEqual(items[0]["host_id"], "h1")
+        # command_redacted already holds the full line; argv must not repeat.
+        self.assertEqual(items[0]["command"], "useradd -m bob")
+        self.assertEqual(items[0]["occurred_at"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual(items[1]["command"], "useradd -m bob --masked")
+        high = self.client.get("/api/v2/alerts?score_min=0.5", headers=headers).json()
+        self.assertEqual([item["alert_id"] for item in high["items"]], ["al-dup"])
+        self.assertEqual(high["total"], 1)
+        low = self.client.get("/api/v2/alerts?score_max=0.5", headers=headers).json()
+        self.assertEqual([item["alert_id"] for item in low["items"]], ["al-low"])
+        band = self.client.get(
+            "/api/v2/alerts?score_min=0.3&score_max=0.4", headers=headers).json()
+        self.assertEqual([item["alert_id"] for item in band["items"]], ["al-low"])
+        # Filtering/sorting happen before pagination.
+        page = self.client.get(
+            "/api/v2/alerts?score_min=0&sort=score&limit=1&offset=1",
+            headers=headers).json()
+        self.assertEqual(page["total"], 2)
+        self.assertEqual([item["alert_id"] for item in page["items"]], ["al-low"])
+        for query in ("sort=bogus", "score_min=0.8&score_max=0.2",
+                      "score_min=2", "score_max=-0.1"):
+            response = self.client.get("/api/v2/alerts?" + query, headers=headers)
+            self.assertEqual(response.status_code, 422, query + " " + response.text)
+
+    def test_case_create_syncs_alert_and_patch_close_resolves(self):
+        headers = self.headers(self.login())
+        created = self.client.post("/api/v2/cases", headers=headers, json={
+            "alert_id": "al-dup", "scope_id": "a", "title": "sync", "summary": "s"})
+        self.assertEqual(created.status_code, 201, created.text)
+        case = created.json()
+        self.assertEqual(case["alert_state"], "investigating")
+        self.assertEqual(case["alert_version"], 2)
+        alert = self.client.get("/api/v2/alerts/al-dup?scope_id=a", headers=headers).json()
+        self.assertEqual((alert["state"], alert["version"]), ("investigating", 2))
+        case_url = "/api/v2/cases/" + case["case_id"]
+        closed = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "expected_version": 1, "scope_id": "a"})
+        self.assertEqual(closed.status_code, 200, closed.text)
+        self.assertEqual((closed.json()["status"], closed.json()["version"]), ("closed", 2))
+        self.assertEqual(closed.json()["alert_states"],
+                         [{"alert_id": "al-dup", "state": "resolved", "version": 3}])
+        alert = self.client.get("/api/v2/alerts/al-dup?scope_id=a", headers=headers).json()
+        self.assertEqual((alert["state"], alert["version"]), ("resolved", 3))
+        # Idempotent repeat with the now-stale expected_version still succeeds.
+        repeat = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "expected_version": 1, "scope_id": "a"})
+        self.assertEqual(repeat.status_code, 200, repeat.text)
+        self.assertEqual(repeat.json()["version"], 2)
+        self.assertEqual(repeat.json()["alert_states"],
+                         [{"alert_id": "al-dup", "state": "resolved", "version": 3}])
+        # Same status may still update the summary (version +1, alert untouched).
+        summarized = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "summary": "done", "scope_id": "a"})
+        self.assertEqual(summarized.status_code, 200, summarized.text)
+        self.assertEqual((summarized.json()["summary"], summarized.json()["version"]),
+                         ("done", 3))
+        self.assertEqual(summarized.json()["alert_states"][0]["version"], 3)
+        invalid = self.client.patch(case_url, headers=headers, json={
+            "status": "open", "scope_id": "a"})
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+        reopened = self.client.patch(case_url, headers=headers, json={
+            "status": "investigating", "expected_version": 3, "scope_id": "a"})
+        self.assertEqual(reopened.status_code, 200, reopened.text)
+        self.assertEqual(reopened.json()["version"], 4)
+        self.assertEqual(reopened.json()["alert_states"],
+                         [{"alert_id": "al-dup", "state": "investigating", "version": 4}])
+        stale = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "expected_version": 3, "scope_id": "a"})
+        self.assertEqual(stale.status_code, 412, stale.text)
+        reclosed = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "expected_version": 4, "scope_id": "a"})
+        self.assertEqual(reclosed.status_code, 200, reclosed.text)
+        self.assertEqual(reclosed.json()["alert_states"],
+                         [{"alert_id": "al-dup", "state": "resolved", "version": 5}])
+
+    def test_patch_case_unauthorized_is_denied(self):
+        headers = self.headers(self.login())
+        created = self.client.post("/api/v2/cases", headers=headers, json={
+            "alert_id": "al-dup", "scope_id": "a", "title": "owned", "summary": "s"})
+        self.assertEqual(created.status_code, 201, created.text)
+        case_url = "/api/v2/cases/" + created.json()["case_id"]
+        # Carol's investigator grant covers a different host/actor: not visible.
+        carol = self.headers(self.login("carol"))
+        self.assertEqual(self.client.patch(
+            case_url, headers=carol, json={"status": "closed"}).status_code, 404)
+        # Analyst-only (read wildcard, no investigator role): forbidden.
+        erin = self.store.create_user("erin", PASSWORD)
+        self.store.grant(erin, scope_id="a", host_id=None, actor_id=None, role="analyst")
+        self.assertEqual(self.client.patch(
+            case_url, headers=self.headers(self.login("erin")),
+            json={"status": "closed"}).status_code, 403)
+        # Read-visible but investigator grant does not cover the evidence
+        # events: denied by the write-coverage check.
+        gina = self.store.create_user("gina", PASSWORD)
+        self.store.grant(gina, scope_id="a", host_id=None, actor_id=None, role="analyst")
+        self.store.grant(gina, scope_id="a", host_id="h2", actor_id="y", role="investigator")
+        self.assertEqual(self.client.patch(
+            case_url, headers=self.headers(self.login("gina")),
+            json={"status": "closed"}).status_code, 403)
+        unchanged = self.client.get(case_url, headers=headers).json()
+        self.assertEqual((unchanged["status"], unchanged["version"]), ("open", 1))
+        self.assertEqual(self.client.patch(
+            case_url, headers=headers, json={"status": "bogus"}).status_code, 422)
+        self.assertEqual(self.client.patch(
+            case_url, headers=headers, json={}).status_code, 422)
 
 
 if __name__ == "__main__":
