@@ -296,6 +296,7 @@
     // scope, so clear them. A write 403 (e.g. triage without the assigner
     // role) must keep the list and detail the user is working on.
     if (response.status === 403 && (options.method || "GET").toUpperCase() === "GET") {
+      clearReviews();
       clearDetail();
       $("alert-rows").replaceChildren();
       $("alert-count").textContent = "—";
@@ -331,7 +332,73 @@
     $("detail").appendChild(empty);
   }
 
+  let reviewRevision = 0;
+  function clearReviews() {
+    reviewRevision++;
+    const root = $("review-results");
+    if (root) root.replaceChildren();
+  }
+
+  async function showReviews(decision) {
+    clearReviews();
+    const revision = reviewRevision;
+    const root = $("review-results");
+    try {
+      if (decision) await api("/api/v2/feedback", {
+        method: "POST", headers: authHeaders({"Content-Type": "application/json"}),
+        body: JSON.stringify(decision)
+      });
+      if (revision !== reviewRevision) return;
+      const report = await api("/api/v2/feedback", {headers: authHeaders()});
+      if (revision !== reviewRevision) return;
+      function link(item, title) {
+        const b = textNode("button", title);
+        b.type = "button";
+        b.onclick = () => openAlert(item.alert_id, item.scope_id);
+        root.appendChild(b);
+      }
+      root.appendChild(textNode("h3", "승인된 유사 경보 묶음 · " + report.groups.length + "개"));
+      for (const group of report.groups) {
+        root.appendChild(textNode("p", (group.priority ? "우선 검토" : "승인 예외 참고") +
+          " · " + group.host + " · " + group.command + " · " + group.alert_ids.length + "건"));
+        group.alert_ids.forEach((alert_id, i) => link({alert_id, scope_id: group.scope_id}, "경보 " + (i+1)));
+      }
+      root.appendChild(textNode("h3", "규칙 적중 경보 중 정상 확정 비율"));
+      root.appendChild(textNode("p", "현재 조회 가능한 전체 적중 경보 기준입니다. 미해결도 분모에 포함하며 승인 여부와 별도로 집계합니다."));
+      for (const r of report.rates) {
+        const name = /^POL-\d{3}$/.test(r.rule) && policy[Number(r.rule.slice(4))];
+        root.appendChild(textNode("p", r.scope_id + " · " + (name || "정책 규칙") +
+          " (" + r.rule + " / " + r.rule_version + ") · " + r.normal + "/" + r.total +
+          "건 · " + (100*r.normal/r.total).toFixed(1) + "%"));
+      }
+      root.appendChild(textNode("h3", "판단 검토 · " + report.candidates.length + "건"));
+      for (const c of report.candidates) {
+        const status = {pending:"검토 대기", approved:"승인", rejected:"반려", expired:"적용 종료"};
+        root.appendChild(textNode("p", (c.feedback === "normal" ? "정상 · 예외 제안" : "비정상 · 우선 검토 제안") +
+          " · " + c.scope_id + " · " + c.host + " · " + (c.command || "명령 기록 없음") +
+          " · 제안 " + c.proposer + " · " + status[c.decision] +
+          (c.reviewer ? " · 검토 " + c.reviewer + " " + c.reviewed_at : "") +
+          (c.evidence_count > 1 ? " · 복수 근거로 묶음 제외" : "")));
+        link(c, "근거 확인");
+        if (!c.can_review) continue;
+        for (const result of ["approved", "rejected"]) {
+          const btn = textNode("button", status[result]);
+          btn.type = "button";
+          btn.onclick = () => {
+            const {alert_id, scope_id, version, evidence_key} = c;
+            showReviews({alert_id, scope_id, version, evidence_key, decision: result});
+          };
+          root.appendChild(btn);
+        }
+      }
+    } catch (err) {
+      if (revision === reviewRevision && !ignoreFailure(err))
+        root.textContent = errorText(err, "검토 결과를 확인할 수 없습니다. 목록을 다시 조회하세요.");
+    }
+  }
+
   function clearSessionUi() {
+    clearReviews();
     token = null;
     offset = 0;
     listId++;
@@ -677,6 +744,7 @@
         })
       });
       if (id !== detailId) return;
+      clearReviews();
       selected = updated;
       renderDetail(selected);
       await refreshAlerts();
@@ -688,6 +756,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
+    if ($("review-refresh")) $("review-refresh").onclick = () => showReviews();
     $("login-form").addEventListener("submit", login);
     $("logout").addEventListener("click", logout);
     $("request").addEventListener("submit", submitRequest);
