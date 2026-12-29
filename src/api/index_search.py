@@ -58,8 +58,15 @@ class SearchRepository(ScopedRepository):
     def authorized(self, body, candidates):
         def read(conn, ctx):
             allowed = self._allowed(conn, ctx, body, candidates)
-            return [dict(content=allowed[key][0], metadata=allowed[key][1], similarity_score=score)
-                    for key, score in candidates.items() if key in allowed][:body.top_k]
+            if not allowed:
+                return []
+            e = events.c
+            names = {(r.scope_id, r.event_id): r.actor_name for r in conn.execute(
+                select(e.scope_id, e.event_id, e.actor_name).where(
+                    event_predicate(ctx), ~recorded(index_deletions),
+                    tuple_(e.scope_id, e.event_id).in_(list(allowed))))}
+            return [dict(user_name=names[key], content=allowed[key][0], metadata=allowed[key][1], similarity_score=score)
+                    for key, score in candidates.items() if key in allowed and key in names][:body.top_k]
         return self._run("investigations.search", read)
 
 

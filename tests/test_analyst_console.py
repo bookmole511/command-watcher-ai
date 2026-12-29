@@ -61,13 +61,21 @@ class ConsoleTests(TestCase):
         self.open_console(alerts.D02InvestigationTests(), "alice")
         page = self.page
         page.locator("#alert-rows tr").filter(has_text="useradd -m bob").locator("button").click()
-        self.expect(page.locator("#detail")).to_contain_text("al-dup")
+        detail = page.locator("#detail")
+        self.expect(detail).to_contain_text("성공(0)")
+        self.expect(detail).to_contain_text("KST")
+        self.assertNotIn("al-dup", detail.inner_text())
+        detail.locator("summary").first.click()
+        self.expect(detail).to_contain_text("al-dup")
+        self.expect(detail).to_contain_text("수신 시각")
+        detail.locator("summary").first.click()
         # Full masked command with args, not just the command name.
         self.expect(page.locator("#detail")).to_contain_text("useradd -m bob")
         self.expect(page.locator("#detail")).to_contain_text("탐지 점수 91%")
         self.expect(page.locator("#detail")).to_contain_text("판정은 경보로 기록됐")
         page.fill("#triage-notes", "<img src=x onerror=alert(1)>")
         page.select_option("#triage-status", "assigned")
+        page.select_option("#investigator", "alice")
         page.click("#triage-form button")
         self.expect(page.locator("#status")).to_contain_text("저장")
         self.expect(page.locator("#detail img")).to_have_count(0)
@@ -128,6 +136,8 @@ class ConsoleTests(TestCase):
         rows.first.locator("button").click()
         self.expect(page.locator("#detail h2")).to_contain_text("91%")
         self.expect(page.locator("#detail .card").first).to_contain_text("91%")
+        self.assertNotIn("34%", page.locator("#detail").inner_text())
+        page.get_by_text("관련 근거 1건").click()
         self.expect(page.locator("#detail")).to_contain_text("34%")
 
     def test_scoped_queries_search_reports_and_expiry(self):
@@ -149,6 +159,9 @@ class ConsoleTests(TestCase):
         page.fill("#query", "어제 로그")
         page.click("#run")
         self.expect(result).to_contain_text("first")
+        self.assertNotIn("first", result.inner_text())
+        self.assertIn("실패(1)", result.inner_text())
+        self.assertIn("KST", result.inner_text())
         self.expect(result).not_to_contain_text("hidden")
         self.expect(result).not_to_contain_text("other")
         page.fill("#query", "어제 오늘 로그")
@@ -163,6 +176,8 @@ class ConsoleTests(TestCase):
         page.click("#run")
         self.expect(result).to_contain_text("준수 점수")
         self.expect(result.locator("td").first).to_have_text("75")
+        self.expect(result).to_contain_text("직전 동일 길이 기간")
+        self.expect(result).to_contain_text("대표 사례")
         page.select_option("#kind", label="추천")
         page.click("#run")
         self.expect(result).to_contain_text("66.7%")
@@ -171,12 +186,21 @@ class ConsoleTests(TestCase):
         self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
         page.click('[data-view="search"]')
         page.fill("#query", "ls")
-        page.fill("#scope", "b")
+        self.expect(page.locator("#scope-field")).to_be_hidden()
+        denied = page.evaluate("""async () => {
+          const select = document.getElementById("scope");
+          select.add(new Option("b", "b")); select.value = "b"; return select.value;
+        }""")
+        self.assertEqual(denied, "b")
         page.click("#run")
         self.expect(result).to_contain_text("권한")
-        page.fill("#scope", "a")
+        page.eval_on_selector("#scope", "el => el.value = 'a'")
         page.click("#run")
         self.expect(result).to_contain_text("유사도")
+        self.expect(page.locator("#index-state")).to_contain_text("KST")
+        self.expect(result).to_contain_text("경보와 맥락")
+        result.get_by_text("경보와 맥락", exact=True).first.click()
+        self.expect(result).to_contain_text("연결된 경보")
         self.expect(result).not_to_contain_text("hidden")
         fixture.app.state.investigation_index.candidates = Mock(side_effect=RuntimeError(reports.LEAK))
         page.click("#run")
@@ -203,7 +227,7 @@ class StaticConsoleTests(TestCase):
     def test_score_filter_and_sort_controls_and_params(self):
         self.assertIn('id="filter-score"', self.html)
         self.assertIn("60% 이상", self.html)
-        self.assertIn("30% 미만 규칙 경보", self.html)
+        self.assertIn("30% 미만 (낮은 점수 · 규칙 확인)", self.html)
         self.assertIn('id="filter-sort"', self.html)
         self.assertIn('<option value="recent">최신순</option>', self.html)
         self.assertIn('<option value="score">점수 높은 순</option>', self.html)
@@ -214,7 +238,7 @@ class StaticConsoleTests(TestCase):
     def test_alert_list_host_command_columns(self):
         self.assertIn(
             "<tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th>"
-            "<th>심각도</th><th>상태</th><th>근거</th></tr>", self.html)
+            "<th>심각도</th><th>상태</th><th>적중 규칙</th><th id=\"scope-column\" hidden>범위</th><th>근거</th></tr>", self.html)
         self.assertIn("item.host_id", self.js)
         self.assertIn("item.command", self.js)
         self.assertIn("item.occurred_at", self.js)
@@ -223,7 +247,7 @@ class StaticConsoleTests(TestCase):
         self.assertNotIn("textNode(\"td\", item.scope_id)", self.js)
         self.assertNotIn("textNode(\"td\", item.alert_id)", self.js)
         self.assertNotIn("textNode(\"td\", item.version)", self.js)
-        self.assertIn('"범위 " + alert.scope_id', self.js)
+        self.assertNotIn('"범위 " + alert.scope_id', self.js)
 
     def test_detail_score_guidance_strings(self):
         # No threshold is stored with a detection, so guidance derives

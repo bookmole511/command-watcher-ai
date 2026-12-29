@@ -147,7 +147,9 @@ def create_access_router():
     def me(request: Request):
         store,identity=principal_for(request)
         ctx=store.current(identity,request.state.request_id)
-        return {"user_id":ctx.user_id,"username":ctx.username,"roles":sorted(ctx.roles)}
+        from src.api.access import READ_ROLES
+        return {"user_id":ctx.user_id,"username":ctx.username,"roles":sorted(ctx.roles),
+                "scopes": sorted({g.scope_id for g in ctx.grants if g.role in READ_ROLES})}
 
     @router.get("/events/summary")
     def summary(request: Request,scope_id:str|None=Query(default=None,max_length=128),

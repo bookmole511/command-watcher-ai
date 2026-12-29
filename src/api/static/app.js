@@ -1,4 +1,80 @@
 (function () {
+  let scopes = [];
+  function timestamp(value) {
+    if (!value) return "시각 기록 없음";
+    const d = new Date(value);
+    if (!Number.isFinite(d.getTime())) return "시각 형식 확인 필요";
+    const fmt = date => date.toISOString().slice(0, 19).replace("T", " ");
+    return fmt(new Date(d.getTime() + 32400000)) + " KST (" + fmt(d) + " UTC)";
+  }
+
+  function exitLabel(code) {
+    return code == null ? "종료 코드 미수집" : code === 0 ? "성공(0)" : "실패(" + code + ")";
+  }
+
+  function account(name, id) {
+    return typeof name === "string" && name.trim() && name !== id &&
+      !/^(?:unknown|[a-f0-9-]{32,}|sha\d+:.*)$/i.test(name) ? name : "계정명 확인 불가";
+  }
+
+  function fold(root, title) {
+    const box = document.createElement("details");
+    box.appendChild(textNode("summary", title));
+    root.appendChild(box);
+    return box;
+  }
+
+  function ruleName(id) {
+    return /^POL-\d{3}$/.test(id) && policy[Number(id.slice(4))] || "등록된 정책 규칙 적중";
+  }
+
+  async function showIndex() {
+    const current = sessionGen;
+    const node = $("index-state");
+    node.textContent = "색인 확인 중…";
+    try {
+      const status = await api("/api/v2/console/index", {headers: authHeaders()});
+      if (view !== "search" || current !== sessionGen || !token) return;
+      node.textContent = status.last_indexed
+        ? "허용 범위의 마지막 색인 반영 · " + timestamp(status.last_indexed)
+        : "열람 가능한 색인 기록 없음 · 색인 실행과 수집 상태를 확인하세요.";
+    } catch (err) {
+      if (view === "search" && current === sessionGen) node.textContent = "색인 상태 확인 불가";
+    }
+  }
+
+  function contextButton(root, scope, eventId, title) {
+    if (!scope || !eventId) return;
+    const button = textNode("button", title);
+    button.type = "button";
+    root.appendChild(button);
+    const panel = document.createElement("div");
+    root.appendChild(panel);
+    button.onclick = async () => {
+      panel.replaceChildren();
+      button.disabled = true;
+      try {
+        const data = await api("/api/v2/console/context?" +
+          new URLSearchParams({scope_id: scope, event_id: eventId}), {headers: authHeaders()});
+        panel.appendChild(textNode("p", account(data.actor_name) + " · " + (data.command || "명령 기록 없음")));
+        if (!data.timeline.length) panel.appendChild(textNode("p", "같은 세션에서 확인 가능한 전후 기록 없음"));
+        for (const item of data.timeline) panel.appendChild(textNode("p",
+          (item.before ? "이전 " : "이후 ") + timestamp(item.at) + " · " + (item.command || "명령 기록 없음")));
+        for (const [key, heading] of [["linked", "연결된 경보"], ["previous", "같은 계정·호스트의 이전 경보"]]) {
+          panel.appendChild(textNode("h4", heading + (data[key].length ? " (최대 5건)" : " · 조회 가능한 기록 없음")));
+          for (const ref of data[key]) {
+            const link = textNode("button", label(ref.state) + " · " + timestamp(ref.at));
+            link.type = "button";
+            link.onclick = () => { selectView("alerts"); openAlert(ref.alert_id, scope); };
+            panel.appendChild(link);
+          }
+        }
+      } catch (err) {
+        panel.textContent = errorText(err, "삭제 또는 권한 변경 등으로 근거를 확인할 수 없습니다.");
+      } finally { button.disabled = false; }
+    };
+  }
+
   var token = null;
   var selected = null;
   var sessionGen = 0;
@@ -9,9 +85,9 @@
     complete: "판정 완료", partial: "일부 근거로 판정", undetermined: "판정 보류",
     open: "신규", assigned: "배정", investigating: "조사 중", resolved: "해결", reopened: "재개",
     Low: "낮음", Medium: "보통", High: "높음", Critical: "긴급",
-    generated: "생성 완료", queued: "대기", running: "생성 중", unavailable: "사용 불가",
+    generated: "AI 설명", queued: "대기", running: "생성 중", unavailable: "사용 불가",
     deferred_capacity: "용량 보류 · 고정 근거", busy: "처리 지연 · 고정 근거",
-    fallback: "고정 근거", dead: "재시도 종료 · 고정 근거"
+    fallback: "고정 근거 설명 (AI 설명 미사용)", dead: "재시도 종료 · 고정 근거"
   };
 
   function label(value) {
@@ -29,15 +105,15 @@
     reports: ["감사·추천", "기간을 지정하지 않으면 최근 30일을 조회합니다.", ""]
   };
   const columns = {
-    occurred_at: "실행 시각 (UTC)", timestamp: "시각 (UTC)", scope_id: "범위",
-    host_id: "호스트", user_name: "사용자", actor_id: "계정", command: "명령",
+    occurred_at: "실행 시각", timestamp: "시각", scope_id: "범위",
+    host_id: "호스트", user_name: "사용자", total_uses: "사용 횟수", command: "명령",
     exit_code: "종료 코드", event_count: "건수", user_count: "사용자 수",
     unknown_exit: "종료 미상", excluded_raw_text: "문자열 제외", failed_count: "실패",
     command_count: "명령 수", client_ip: "접속 IP", access_count: "접속 수",
     rule_id: "규칙", severity: "심각도", total_events: "전체", matched_events: "적중 이벤트",
     rule_hit_count: "규칙 적중", score: "준수 점수", quarantined_events: "격리",
     success_count: "성공", failure_count: "실패", unknown: "미상",
-    success_rate_display: "성공률", similarity: "유사도", event_id: "이벤트 ID"
+    success_rate_display: "성공률", similarity: "유사도", linked: "처리 내역"
   };
 
   function selectView(name) {
@@ -53,14 +129,17 @@
     });
     $("alerts").hidden = name !== "alerts";
     $("workspace").hidden = name === "alerts";
+    $("index-state").hidden = name !== "search";
     if (name === "alerts") return;
+    if (name === "search") showIndex();
     const report = name === "reports";
     $("report-fields").hidden = !report;
     $("question").hidden = report;
     $("query").required = !report;
-    $("scope-field").hidden = name !== "search";
+    $("scope-field").hidden = name !== "search" || scopes.length <= 1;
     [$("heading").textContent, $("hint").textContent, $("prompt").textContent] = titles[name];
     if (name === "analysis") {
+      $("examples").appendChild(textNode("p", "기간 + 대상 계정 + 명령 + 결과 조건으로 질문하세요. 계열 추측 대신 구체적인 명령을 사용하세요."));
       for (const sample of ["어제 실패 건수", "최근 7일 로그", "종료 코드 미상"]) {
         const button = textNode("button", sample);
         button.type = "button";
@@ -72,9 +151,9 @@
   }
 
   // Only documented public columns. Never render arbitrary response objects.
-  function table(rows, keys = Object.keys(columns)) {
+  function table(rows, keys = Object.keys(columns), target = $("results")) {
     if (!rows.length) return;
-    const fields = keys.filter(key => rows.some(row => Object.hasOwn(row, key)));
+    const fields = keys.filter(key => (key !== "scope_id" || scopes.length > 1) && rows.some(row => Object.hasOwn(row, key)));
     if (!fields.length) return;
     const wrap = document.createElement("div");
     wrap.className = "table-wrap";
@@ -86,11 +165,16 @@
       const tr = body.insertRow();
       for (const key of fields) {
         const val = row[key];
-        tr.insertCell().textContent = val == null || typeof val === "object" ? "미상" : String(val);
+        const cell = tr.insertCell();
+        if (key === "linked") contextButton(cell, row.scope_id, row.event_id, "경보와 맥락");
+        else if (key === "exit_code") cell.textContent = exitLabel(val);
+        else if (key === "timestamp" || key === "occurred_at") cell.textContent = timestamp(val);
+        else if (key === "user_name") cell.textContent = account(val, row.actor_id);
+        else cell.textContent = val == null || typeof val === "object" ? "기록 없음" : String(val);
       }
     }
     wrap.appendChild(grid);
-    $("results").appendChild(wrap);
+    target.appendChild(wrap);
   }
 
   const unavailableReasons = {
@@ -131,11 +215,11 @@
     const audit = data.compliance;
     const rec = data.recommendation;
     if (audit && audit.total_events != null) {
-      root.appendChild(textNode("h3", "참고 수치 (판정 불가)"));
-      table([audit], ["total_events", "matched_events", "rule_hit_count", "quarantined_events"]);
+      const ref = fold(root, "참고 수치 (판정 불가) · 판정에 쓸 수 없음");
+      table([audit], ["total_events", "matched_events", "rule_hit_count", "quarantined_events"], ref);
     } else if (rec && rec.summary_stats && rec.summary_stats.total_events != null) {
-      root.appendChild(textNode("h3", "참고 수치 (판정 불가)"));
-      table([rec.summary_stats], ["total_events", "success_count", "failure_count", "unknown"]);
+      const ref = fold(root, "참고 수치 (판정 불가) · 판정에 쓸 수 없음");
+      table([rec.summary_stats], ["total_events", "success_count", "failure_count", "unknown"], ref);
     }
   }
 
@@ -154,9 +238,20 @@
     root.appendChild(textNode("h2", data.status === "empty" ? "조건에 맞는 결과가 없습니다." :
       "조회 결과 · " + data.result_count + "건"));
     if (data.start_utc && data.end_utc_exclusive) {
-      root.appendChild(textNode("p", data.start_utc + " ~ " + data.end_utc_exclusive + " (종료 시각 제외)"));
+      root.appendChild(textNode("p", timestamp(data.start_utc) + " ~ " + timestamp(data.end_utc_exclusive) + " (종료 시각 제외)"));
     }
-    if (data.analysis_id) root.appendChild(textNode("p", "분석 ID " + data.analysis_id));
+    if (data.analysis_id) fold(root, "분석 식별자").appendChild(textNode("p", "결과 재조회 번호 · " + data.analysis_id));
+    if (data.conditions) {
+      const c = data.conditions;
+      const filters = [c.user_name && "계정 " + account(c.user_name), c.host_id && "호스트 " + c.host_id,
+        c.command_filter && "명령 필터 적용", c.exit_code != null && exitLabel(c.exit_code),
+        ({success:"성공", failure:"실패", unknown:"종료 코드 미수집"})[c.outcome],
+        c.limit && "최대 " + c.limit + "건"].filter(Boolean);
+      root.appendChild(textNode("p", "조회 조건 · " + (filters.join(" · ") || "허용 범위 전체")));
+    }
+    if (data.collection === "gap" || data.collection === "unknown")
+      root.appendChild(textNode("p", data.collection === "gap" ?
+        "수집 공백이 있어 일부 자료만 포함될 수 있습니다." : "수집 구간의 완전성을 확인할 수 없습니다."));
     const audit = data.compliance;
     const rec = data.recommendation;
     if (audit || rec) {
@@ -164,22 +259,46 @@
       const stats = (audit || rec).summary_stats;
       if (audit) {
         table([audit], ["score", "total_events", "matched_events", "rule_hit_count", "quarantined_events"]);
-        table(audit.violations || []);
+        root.appendChild(textNode("p", "준수 점수는 격리 제외 전체 이벤트 중 규칙에 적중하지 않은 비율입니다. 한 이벤트의 여러 적중은 한 번만 셉니다."));
+        if (audit.score != null) root.appendChild(textNode("p", data.previous_score == null ?
+          "직전 동일 길이 기간은 비교 자료가 부족하거나 판정할 수 없습니다." :
+          "직전 동일 길이 기간 " + data.previous_score + "점 · 변화 " +
+          (audit.score - data.previous_score).toFixed(2) + "점"));
+        const violations = new Map();
+        for (const hit of audit.violations || []) {
+          if (!violations.has(hit.rule_id)) violations.set(hit.rule_id, {hit, count:0});
+          violations.get(hit.rule_id).count++;
+        }
+        for (const [id, {hit, count}] of violations) {
+          root.appendChild(textNode("p", ruleName(id) + " · " + count + "건"));
+          contextButton(root, hit.scope_id, hit.event_id, "대표 사례");
+          fold(root, "규칙 식별자").appendChild(textNode("p", "정책 조회 코드 · " + id));
+        }
       } else {
         table([stats], ["total_events", "success_count", "failure_count", "unknown", "success_rate_display"]);
         root.appendChild(textNode("h3", "허용 범위의 추천 명령"));
         if (!rec.global_top_reliable.length) root.appendChild(textNode("p", "추천 기준에 맞는 명령이 없습니다."));
-        table(rec.global_top_reliable);
+        root.appendChild(textNode("p", "조회 기간 내 허용 범위 전체에서 종료 코드가 있는 시도 2건 이상, 성공률 70% 이상인 읽기 전용 명령입니다."));
+        table(rec.global_top_reliable, ["command", "total_uses", "success_rate_display", "unknown"]);
       }
     } else if (view === "search") {
       table(data.items.map(item => {
-        const {scope_id, event_id, host_id, actor_id, occurred_at_ts} = item.metadata;
-        return {scope_id, event_id, host_id, actor_id, command: item.content,
-          occurred_at: new Date(occurred_at_ts * 1000).toISOString(),
-          similarity: item.similarity_score.toFixed(3)};
+        const {scope_id, event_id, occurred_at_ts} = item.metadata;
+        const similarity = item.similarity_score;
+        return {scope_id, event_id, host_id:item.metadata.host_id, user_name:item.user_name,
+          command:item.content, linked:true, occurred_at:new Date(occurred_at_ts * 1000).toISOString(),
+          similarity:similarity.toFixed(3) + (similarity >= 0.8 ? " (높음)" : " (보통)")};
       }));
+      root.appendChild(textNode("p", "높음은 유사도 0.8 이상을 구분하는 화면 표시이며 위험도와 무관합니다."));
+      const ids = fold(root, "검색 기록 식별자");
+      data.items.forEach((item, i) => ids.appendChild(textNode("p", (i + 1) + "행의 원본 이벤트 번호 · " + item.metadata.event_id)));
     } else {
       table(data.items);
+      const withIds = data.items.filter(item => item.event_id);
+      if (withIds.length) {
+        const ids = fold(root, "명령 기록 식별자");
+        withIds.forEach((item, i) => ids.appendChild(textNode("p", (i+1) + "행 원본 번호 · " + item.event_id)));
+      }
     }
   }
 
@@ -323,6 +442,7 @@
     selected = null;
     $("actions").hidden = true;
     $("case-conclusion").value = "";
+    $("investigator").replaceChildren();
     $("feedback").value = "";
     $("detail").replaceChildren();
     var empty = document.createElement("p");
@@ -338,6 +458,10 @@
     selectView("alerts");
     $("page").textContent = "";
     $("who").textContent = "";
+    scopes = [];
+    $("scope").replaceChildren();
+    $("filter-assignment").value = "";
+    $("index-state").textContent = "";
     $("password").value = "";
     $("alert-rows").replaceChildren();
     $("alert-count").textContent = "0";
@@ -382,7 +506,7 @@
 
   function scorePercent(score) {
     return typeof score === "number" && isFinite(score)
-      ? Math.round(score * 100) + "%" : "미상";
+      ? Math.round(score * 100) + "%" : "점수 기록 없음";
   }
 
   async function login(event) {
@@ -404,7 +528,14 @@
       $("triage-notes").value = "";
       clearDetail();
       var me = await api("/api/v2/auth/me", { headers: authHeaders() });
-      $("who").textContent = me.username + " (" + me.roles.join(", ") + ")";
+      $("who").textContent = me.username;
+      scopes = me.scopes || [];
+      $("scope-column").hidden = scopes.length < 2;
+      for (const scope of ["", ...scopes]) {
+        const option = textNode("option", scope || "허용 범위 전체");
+        option.value = scope;
+        $("scope").appendChild(option);
+      }
       showApp(true);
       setStatus("로그인했습니다.");
       try { await refreshAlerts(); } catch (err) {
@@ -450,6 +581,7 @@
     $("alert-count").textContent = "—";
     $("page").textContent = "";
     $("prev").disabled = $("next").disabled = true;
+    if ($("filter-assignment").value) params.set("assignment", $("filter-assignment").value);
     if ($("filter-status").value) params.set("status", $("filter-status").value);
     if ($("filter-severity").value) params.set("severity", $("filter-severity").value);
     if ($("filter-score").value === "high") params.set("score_min", "0.6");
@@ -469,13 +601,14 @@
     $("alert-count").textContent = String(data.total);
     data.items.forEach(function (item) {
       var tr = document.createElement("tr");
-      tr.appendChild(textNode("td", item.host_id || "미상"));
-      tr.appendChild(textNode("td", item.command || "미상"));
-      tr.appendChild(textNode("td", item.occurred_at
-        ? String(item.occurred_at).slice(0, 16).replace("T", " ") + " UTC" : "미상"));
+      tr.appendChild(textNode("td", item.host_id || "호스트 기록 없음"));
+      tr.appendChild(textNode("td", item.command || "명령 기록 없음"));
+      tr.appendChild(textNode("td", timestamp(item.occurred_at)));
       tr.appendChild(textNode("td", scorePercent(item.score)));
       tr.appendChild(textNode("td", label(item.severity)));
-      tr.appendChild(textNode("td", label(item.state)));
+      tr.appendChild(textNode("td", label(item.state) + (item.reopen_count ? " · 재개 " + item.reopen_count + "회" : "")));
+      tr.appendChild(textNode("td", (item.rule_ids || []).map(ruleName).join(", ") || "적중 기록 없음"));
+      if (scopes.length > 1) tr.appendChild(textNode("td", String(item.scope_id)));
       var action = document.createElement("td");
       var button = document.createElement("button");
       button.type = "button";
@@ -524,7 +657,7 @@
     if (explanation && explanation.error_code) {
       const code = String(explanation.error_code);
       block.appendChild(textNode("p", code.includes("model_mismatch")
-        ? "승인 모델과 일치하지 않아 생성된 설명을 제외했습니다."
+        ? "설명 모델 설정이 어긋났습니다. 고정 근거를 확인하고 운영자에게 알리세요."
         : "생성된 설명을 사용할 수 없습니다. 판정 근거를 확인하세요."));
     }
     return block;
@@ -558,39 +691,23 @@
   ];
 
   function updateResolution() {
+    $("assignment-target").hidden = $("triage-status").value !== "assigned";
     const resolving = $("triage-status").value === "resolved";
     const closing = resolving && selected && Object.keys(selected.case_versions || {}).length > 0;
     $("resolution").hidden = !resolving;
     $("conclusion-field").hidden = !closing;
     $("case-conclusion").required = Boolean(closing);
+    $("transition-help").textContent = closing ? "결론을 저장하면 사건이 종료됩니다." :
+      $("triage-status").value === "investigating" ? "열린 사건이 없으면 새 사건을 등록합니다." :
+      resolving ? "해결 판단을 기록합니다. 자동 학습되지 않습니다." : "상태와 메모를 저장합니다.";
   }
 
   function renderDetail(alert) {
     var root = $("detail");
     root.replaceChildren();
     root.appendChild(textNode("h2", "경보 상세 · 최고 점수 " + scorePercent(alert.score)));
-    const history = alert.history || [];
-    const reopened = history.filter(h => h.state === "reopened" ||
-      (h.previous === "resolved" && h.state === "investigating")).length;
-    root.appendChild(textNode("h3", "처리 이력 · 기록 시작 이후 재개 " + reopened + "회"));
-    if (!history.length) root.appendChild(textNode("p", "기록된 변경 없음"));
-    history.forEach(h => {
-      const feedback = h.feedback === "normal" ? " · 정상 (예외 검토 후보)" :
-        h.feedback === "abnormal" ? " · 비정상 (유사 경보 검토 후보)" : "";
-      root.appendChild(textNode("p", h.at.replace("T", " ").replace("+00:00", " UTC") +
-        " · " + (h.by || "담당자 미상") + " · " + label(h.previous) + " → " + label(h.state) + feedback));
-    });
-    if (Object.keys(alert.case_versions || {}).length) root.appendChild(textNode("p", "진행 중인 사건 있음"));
-    root.appendChild(textNode("p", "범위 " + alert.scope_id + " · 상태 " + label(alert.state) + " · 심각도 " + label(alert.severity) + " · 버전 " + alert.version));
-    if (alert.notes) {
-      var notes = document.createElement("div");
-      notes.className = "card";
-      WatcherSafe.setSafeMarkdown(notes, alert.notes);
-      root.appendChild(notes);
-    }
-    if (Object.keys(alert.case_versions || {}).length > 1) {
-      root.appendChild(textNode("p", "진행 중인 사건이 여러 건입니다. 각 사건에서 결론을 등록하세요."));
-    }
+    root.appendChild(textNode("p", "심각도 " + label(alert.severity) + " · 상태 " + label(alert.state)));
+    const related = [];
     const ordered = [...(alert.evidence || [])].reverse().sort((a, b) =>
       (b.detection.score ?? -1) - (a.detection.score ?? -1));
     ordered.forEach(function (item, index) {
@@ -598,31 +715,23 @@
       block.className = "card";
       var event = item.event || {};
       var detection = item.detection || {};
-      const name = event.actor_name;
-      const account = typeof name === "string" && name.trim() && name !== event.actor_id &&
-        !/^(?:unknown|[a-f0-9-]{32,}|sha\d+:.*)$/i.test(name) ? name : "미상";
       block.appendChild(textNode("h3", index ? "관련 근거" : "대표 근거 · 최고 점수 기준"));
-      block.appendChild(textNode("p", "호스트 " + event.host_id + " · 계정 " + account +
-        " · " + (event.occurred_at || "실행 시각 미상")));
-      block.appendChild(textNode("p", fullCommand(event)));
-      block.appendChild(textNode("p", labels[detection.status] || "판정 상태 미상"));
-      const rules = (item.rule_hits || []).map(hit => hit.rule_id);
-      const descriptions = rules.map(id => /^POL-\d{3}$/.test(id) && policy[Number(id.slice(4))] || "정책 규칙 적중");
-      block.appendChild(textNode("p", descriptions.join(", ") || "일치 규칙 없음"));
-      const ids = document.createElement("details");
-      ids.appendChild(textNode("summary", "기술 식별자 보기"));
-      ids.appendChild(textNode("p", "경보 " + alert.alert_id + " · 이벤트 " + event.event_id +
-        " · 판정 " + detection.detection_id + " · 계정 식별자 " + event.actor_id +
-        " · 세션 " + (event.session_id || "미상") + " · 기준선 세대 " + (detection.generation || "미상") +
-        " · 규칙 " + (rules.join(", ") || "없음")));
-      block.appendChild(ids);
+      block.appendChild(textNode("p", "호스트 " + event.host_id + " · 계정 " +
+        account(event.actor_name, event.actor_id) + " · " + timestamp(event.occurred_at)));
+      block.appendChild(textNode("p", fullCommand(event) || "마스킹 명령 기록 없음"));
+      block.appendChild(textNode("p", exitLabel(event.exit_code) + " · " +
+        (labels[detection.status] || "판정 상태 확인 불가")));
+      const rules = Array.isArray(detection.rule_ids) ? detection.rule_ids :
+        (item.rule_hits || []).map(hit => hit.rule_id);
+      block.appendChild(textNode("p", rules.map(ruleName).join(", ") || "일치 규칙 기록 없음"));
       // Score guidance from stored fields only. No threshold or
       // per-signal contribution is stored with the detection, so the
       // text reports the stored decision and rule hits without
       // asserting a numeric cutoff or a forced-alert cause.
       var score = detection.score;
       var hasRuleHits = (item.rule_hits || []).length > 0;
-      block.appendChild(textNode("p", "탐지 점수 " + scorePercent(score)));
+      block.appendChild(textNode("p", "탐지 점수 " + scorePercent(score) +
+        (score == null ? " · 점수 기록 없음" : " · 높을수록 이례적인 패턴을 뜻하며 발생 확률이 아닙니다.")));
       block.appendChild(textNode("p",
         detection.decision === "alert" && hasRuleHits
           ? "판정은 경보로 기록됐고 규칙 적중이 함께 있습니다. 점수만으로 경보 사유를 확정할 수 없습니다" :
@@ -635,11 +744,91 @@
         "심각도는 적중 규칙의 위험 등급이라 점수와 따로 정해집니다"));
       var missing = detection.missing_signals || [];
       if (missing.length) {
-        block.appendChild(textNode("p", "누락 신호: " + missing.join(", ")));
+        block.appendChild(textNode("p", "누락 신호: " + missing.length + "개 · 일부 근거로 판정했습니다."));
       }
       block.appendChild(renderExplanation(item.explanation));
-      root.appendChild(block);
+      contextButton(block, event.scope_id, event.event_id, "같은 세션 전후 명령과 이전 경보");
+      const ids = fold(block, "기술 식별자 보기");
+      for (const [field, value] of [
+        ["경보 · 장애 문의 시 사용할 고유 번호", alert.alert_id],
+        ["이벤트 · 원본 명령 실행 기록 번호", event.event_id],
+        ["판정 · 탐지 판단의 고유 번호", detection.detection_id],
+        ["계정 식별자 · 계정명과 구분하는 내부 값", event.actor_id],
+        ["세션 · 같은 접속의 실행 묶음", event.session_id],
+        ["기준선 세대 · 비교한 평소 패턴의 버전", detection.generation],
+        ["규칙 코드 · 위 정책 설명의 내부 번호", rules.join(", ")],
+        ["수신 시각 · 실행 시각과 비교해 지연 확인", timestamp(event.received_at)],
+        ["규칙 버전 · 판정에 사용한 규칙 집합", detection.rule_version]
+      ]) ids.appendChild(textNode("p", field + " — " + (value || "기록 없음")));
+      if (index === 0) root.appendChild(block);
+      else related.push(block);
     });
+    const history = alert.history || [];
+    const reopened = history.filter(h => h.state === "reopened" ||
+      (h.previous === "resolved" && h.state === "investigating")).length;
+    root.appendChild(textNode("h3", "처리 이력 · 기록 시작 이후 재개 " + reopened + "회"));
+    if (!history.length) root.appendChild(textNode("p", "기록된 변경 없음"));
+    history.forEach(h => {
+      const feedback = h.feedback === "normal" ? " · 정상 (예외 검토 후보)" :
+        h.feedback === "abnormal" ? " · 비정상 (유사 경보 검토 후보)" : "";
+      root.appendChild(textNode("p", timestamp(h.at) +
+        " · " + (h.by || "담당자 미상") + " · " + label(h.previous) + " → " + label(h.state) + feedback));
+    });
+    if (Object.keys(alert.case_versions || {}).length) root.appendChild(textNode("p", "진행 중인 사건 있음"));
+    if (alert.notes) {
+      var notes = document.createElement("div");
+      notes.className = "card";
+      WatcherSafe.setSafeMarkdown(notes, alert.notes);
+      root.appendChild(notes);
+    }
+    for (const c of alert.conclusions || []) {
+      root.appendChild(textNode("p", "사건 결론 · " + timestamp(c.at) + " · " + (c.summary || "기록 없음")));
+    }
+    if (Object.keys(alert.case_versions || {}).length > 1 || alert.state === "resolved") {
+      for (const [id, version] of Object.entries(alert.case_versions || {})) {
+        const section = fold(root, "열린 사건의 결론 등록");
+        const title = textNode("p", "사건 정보 확인 중");
+        section.appendChild(title);
+        const url = "/api/v2/cases/" + encodeURIComponent(id);
+        const input = document.createElement("textarea");
+        input.setAttribute("aria-label", "개별 사건 결론");
+        input.maxLength = 4096;
+        const save = textNode("button", "이 사건 종료 및 연결 경보 해결");
+        save.disabled = true;
+        section.appendChild(input);
+        section.appendChild(save);
+        api(url + "?" + new URLSearchParams({scope_id:alert.scope_id}), {headers:authHeaders()})
+          .then(c => {
+            title.textContent = c.title + " · " + timestamp(c.created_at);
+            save.disabled = c.version !== version;
+          }).catch(() => { title.textContent = "사건을 다시 조회하세요."; });
+        save.onclick = async () => {
+          if (!input.value.trim() || selected !== alert) return;
+          save.disabled = true;
+          try {
+            await api(url, {method:"PATCH", headers:authHeaders({"Content-Type":"application/json"}),
+              body:JSON.stringify({scope_id:alert.scope_id, expected_version:version,
+                summary:input.value.trim(), status:"closed"})});
+            if (selected !== alert) return;
+            await openAlert(alert.alert_id, alert.scope_id);
+            await refreshAlerts();
+          } catch (err) {
+            if (!ignoreFailure(err)) setStatus(errorText(err, "사건 상태를 다시 확인하세요."), true);
+          }
+        };
+      }
+    }
+    if (related.length) {
+      const group = fold(root, "관련 근거 " + related.length + "건");
+      related.forEach(block => group.appendChild(block));
+    }
+    $("investigator").replaceChildren();
+    const choices = alert.eligible_investigators || [];
+    for (const name of ["", ...choices]) {
+      const option = textNode("option", name || (choices.length ? "변경하지 않음" : "배정 가능한 조사자 없음"));
+      option.value = name;
+      $("investigator").appendChild(option);
+    }
     $("triage-status").value = alert.state;
     $("feedback").value = "";
     $("case-conclusion").value = "";
@@ -669,6 +858,7 @@
         body: JSON.stringify({
           expected_version: selected.version,
           workflow: true,
+          assignee: $("triage-status").value === "assigned" ? $("investigator").value || null : null,
           case_versions: selected.case_versions,
           conclusion: $("case-conclusion").required ? $("case-conclusion").value : null,
           feedback: $("resolution").hidden ? null : $("feedback").value || null,
@@ -697,7 +887,7 @@
     $("prev").onclick = () => changePage(offset - 50);
     $("next").onclick = () => changePage(offset + 50);
     $("triage-status").onchange = updateResolution;
-    ["filter-status", "filter-severity", "filter-score", "filter-sort"].forEach(key => {
+    ["filter-assignment", "filter-status", "filter-severity", "filter-score", "filter-sort"].forEach(key => {
       $(key).onchange = () => changePage(0);
     });
     $("refresh").onclick = () => changePage(0);

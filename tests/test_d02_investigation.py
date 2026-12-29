@@ -170,6 +170,50 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertEqual((detail["version"], detail["history"], detail["case_versions"]),
                          (1, [], {}))
 
+    def test_investigation_context_gaps_and_deletion(self):
+        from src.access.schema import index_metadata, index_deletions, index_members
+        index_metadata.create_all(self.engine)
+        stamp = NOW.replace(tzinfo=None)
+        with self.engine.begin() as conn:
+            for key, session, minutes in (("same", "s-1", 1), ("apart", "s-1", 31),
+                                          ("unknown", None, 2), ("diff", "s-2", 3)):
+                self._event(conn, event_id=key, scope="a", host="h1", actor="x",
+                            session=session, source=key, occurred=stamp + timedelta(minutes=minutes))
+            conn.execute(insert(index_members).values(scope_id="a", event_id="evt-dup", indexed_at=stamp))
+        h = self.headers(self.login())
+        url = "/api/v2/console/context?scope_id=a&event_id="
+        self.assertEqual(self.client.get(url+"evt-adj", headers=h).status_code, 404)
+        self.assertEqual(self.client.get(url+"evt-dup").status_code, 401)
+        self.assertIsNotNone(self.client.get("/api/v2/console/index", headers=h).json()["last_indexed"])
+        context = self.client.get(url+"evt-dup", headers=h).json()
+        self.assertEqual(len(context["timeline"]), 1)
+        self.assertEqual(context["linked"][0]["alert_id"], "al-dup")
+        self.assertEqual(self.client.get(url+"unknown", headers=h).json()["timeline"], [])
+        with self.engine.begin() as conn:
+            conn.execute(insert(index_deletions).values(scope_id="a", event_id="evt-dup",
+                                                         requested_at=stamp))
+        self.assertEqual(self.client.get(url+"evt-dup", headers=h).status_code, 404)
+        self.assertIsNone(self.client.get("/api/v2/console/index", headers=h).json()["last_indexed"])
+
+    def test_scope_eligible_assignments_and_filters(self):
+        h = self.headers(self.login())
+        url = "/api/v2/alerts/al-dup?scope_id=a"
+        def listing(which):
+            return self.client.get("/api/v2/alerts?assignment=" + which, headers=h).json()
+        def assign(name):
+            return self.client.patch(url, headers=h, json=dict(expected_version=1,
+                status="assigned", workflow=True, assignee=name))
+        self.assertEqual(listing("unassigned")["total"], 1)
+        self.assertEqual(self.client.get(url, headers=h).json()["eligible_investigators"], ["alice"])
+        self.assertEqual(assign("carol").status_code, 403)
+        self.assertEqual(assign("alice").status_code, 200)
+        self.assertEqual(listing("unassigned")["total"], 0)
+        self.assertEqual(listing("mine")["items"][0]["rule_ids"], ["POL-020"])
+        for version, state in enumerate(["resolved", "reopened"], 2):
+            self.assertEqual(self.client.patch(url, headers=h, json={
+                "status":state, "expected_version":version}).status_code, 200)
+        self.assertEqual(listing("mine")["items"][0]["reopen_count"], 1)
+
     def test_workflow_atomic_close_and_version_fence(self):
         url = "/api/v2/alerts/al-dup?scope_id=a"
         h = self.headers(self.login())

@@ -188,12 +188,13 @@ def create_investigation_router():
                    offset: int = Query(default=0, ge=0, le=10000),
                    score_min: float | None = Query(default=None, ge=0, le=1),
                    score_max: float | None = Query(default=None, ge=0, le=1),
+                   assignment: str | None = Query(None, pattern="^(mine|unassigned)$"),
                    sort: str = Query(default="recent", max_length=16)):
         try:
             return investigation_for(request).list_alerts(
                 status=status, severity=severity, scope_id=scope_id,
                 host_id=host_id, actor_id=actor_id, limit=limit, offset=offset,
-                score_min=score_min, score_max=score_max, sort=sort)
+                score_min=score_min, score_max=score_max, sort=sort, assignment=assignment)
         except ValueError:
             raise AccessFailure("INVALID_REQUEST", 422) from None
 
@@ -248,5 +249,17 @@ def create_investigation_router():
             case_id, status=body.status, summary=body.summary,
             expected_version=body.expected_version, scope_id=body.scope_id)
         return JSONResponse(content=payload, headers={"ETag": f'"{payload["version"]}"'})
+
+    @router.get("/console/index")
+    def console_index(request: Request):
+        from src.access.console import Console
+        return Console(*principal_for(request), request.state.request_id).index_status()
+
+    @router.get("/console/context")
+    def context(request: Request, scope_id: str = Query(max_length=128),
+                event_id: str = Query(max_length=128)):
+        from src.access.console import Console
+        return Console(*principal_for(request), request.state.request_id).context_for(
+            scope_id, event_id)
 
     return router

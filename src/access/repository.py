@@ -178,6 +178,38 @@ class ScopedRepository:
                 size = output[0].get("event_count", output[0].get("user_count", len(output))) if output else 0
                 result = {"operation": plan.operation, "items": output, "result_count": size,
                           "status": "complete" if size else "empty"}
+            from src.api.contracts import sanitize_public_payload
+            result["conditions"] = sanitize_public_payload({
+                key: getattr(plan, key) for key in
+                ("user_name", "host_id", "outcome", "exit_code", "limit")
+                if getattr(plan, key, None) is not None})
+            # Never echo arbitrary command arguments from the query.
+            if getattr(plan, "command_contains", None):
+                result["conditions"]["command_filter"] = True
+            if (isinstance(plan, ReportPlan) and plan.operation == "compliance"
+                    and plan.start and plan.end and result.get("score") is not None):
+                result["previous_score"] = None
+                try:
+                    previous = plan.model_copy(update={
+                        "start": plan.start - (plan.end - plan.start), "end": plan.start})
+                    with conn.begin_nested():
+                        prior = execute_plan(conn, ctx, previous)
+                    if prior and prior.get("status") == "complete":
+                        result["previous_score"] = prior.get("score")
+                except (OverflowError, ValueError):
+                    # A prior interval before the representable date range.
+                    pass
+            if not isinstance(plan, ReportPlan):
+                result["collection"] = "unknown"
+                if plan.start and plan.end:
+                    from src.access.query_execution import collection_health, _filters
+                    try:
+                        with conn.begin_nested():
+                            health = collection_health(conn, _filters(plan, ctx), plan)
+                        result["collection"] = "gap" if health["gap"] else "checked"
+                    except Exception:
+                        # Missing ledger must not look like a complete window.
+                        result["collection"] = "unknown"
             result["scope_ids"] = sorted({g.scope_id for g in ctx.grants if g.role in READ_ROLES})
             if plan.start:
                 result.update(start_utc=plan.start.isoformat(), end_utc_exclusive=plan.end.isoformat())

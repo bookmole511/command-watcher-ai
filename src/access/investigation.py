@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from src.api.access import AccessFailure, AccessStore, Identity, READ_ROLES
 from src.access.schema import (
-    alert_history, users, alert_events, alert_notes, alerts, case_evidence, cases, detection_explanations,
+    alert_history, grants, users, alert_events, alert_notes, alerts, case_evidence, cases, detection_explanations,
     detections, events, index_deletions, rule_hits,
 )
 
@@ -536,6 +536,21 @@ class InvestigationRepository:
             cases.c.status != "closed").order_by(cases.c.case_id)
         return conn.execute(query.with_for_update() if lock else query).mappings().all()
 
+    def _eligible(self, conn, ctx, row):
+        """Only an assigner may enumerate investigators covering this alert."""
+        linked = self._linked_events(conn, row["scope_id"], row["alert_id"])
+        if not self._covers_all_events(ctx, linked, TRIAGE_ROLES):
+            return []
+        g, u = grants.c, users.c
+        pairs = set((item["host_id"], item["actor_id"]) for item in linked)
+        # Each distinct host/account must be covered, including mixed alerts.
+        conditions = [exists().where(
+            g.user_id == u.user_id, g.enabled.is_(True), g.scope_id == row["scope_id"],
+            g.role == "investigator", or_(g.host_id.is_(None), g.host_id == host),
+            or_(g.actor_id.is_(None), g.actor_id == actor)) for host, actor in pairs]
+        return list(conn.scalars(select(u.username).where(
+            u.enabled.is_(True), *conditions).order_by(u.username)))
+
     def _alert_public(self, conn, ctx, row, *, roles, include_evidence=False):
         payload = {
             "alert_id": row["alert_id"],
@@ -553,6 +568,7 @@ class InvestigationRepository:
         }
         if include_evidence:
             payload["evidence"] = self._evidence(conn, ctx, row["scope_id"], row["alert_id"], roles=roles)
+            payload["eligible_investigators"] = self._eligible(conn, ctx, row)
             payload["score"] = max((item["detection"]["score"] for item in payload["evidence"]
                                     if item["detection"]["score"] is not None), default=None)
             h = alert_history.c
@@ -563,6 +579,15 @@ class InvestigationRepository:
             payload["history"] = [
                 dict(previous=c["previous"], state=c["state"], by=c["username"],
                      at=_iso(c["changed_at"]), feedback=c["feedback"]) for c in changes]
+            linked_cases = select(case_evidence.c.case_id).where(
+                case_evidence.c.scope_id == row["scope_id"],
+                case_evidence.c.alert_id == row["alert_id"])
+            closed = conn.execute(select(cases).where(
+                cases.c.scope_id == row["scope_id"], cases.c.status == "closed",
+                cases.c.case_id.in_(linked_cases)).order_by(cases.c.updated_at.desc())).mappings()
+            payload["conclusions"] = [
+                {"at": _iso(c["updated_at"]), "summary": c["summary"]}
+                for c in closed.all() if self._case_visible(conn, ctx, c)]
             payload["case_versions"] = {
                 c["case_id"]: c["version"] for c in self._open_cases(conn, row)
                 if self._case_visible(conn, ctx, c)}
@@ -570,7 +595,7 @@ class InvestigationRepository:
 
     def list_alerts(self, *, status=None, severity=None, scope_id=None, host_id=None,
                     actor_id=None, limit=50, offset=0, score_min=None, score_max=None,
-                    sort="recent"):
+                    sort="recent", assignment=None):
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
             raise ValueError("Invalid limit")
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or offset > 10000:
@@ -601,7 +626,7 @@ class InvestigationRepository:
             rank = func.row_number().over(
                 partition_by=(link.scope_id, link.alert_id),
                 order_by=(det.score.desc(), ev.occurred_at.desc(), det.detection_id.desc()))
-            ranked = (select(link.scope_id, link.alert_id, det.score, ev.host_id,
+            ranked = (select(link.scope_id, link.alert_id, det.score, det.rule_ids, ev.host_id,
                              ev.command_redacted, ev.argv_redacted, ev.raw_text_redacted,
                              ev.occurred_at, rank.label("position_no"))
                       .select_from(alert_events.join(detections, and_(
@@ -616,6 +641,12 @@ class InvestigationRepository:
                 alerts.c.scope_id == summary.scope_id, alerts.c.alert_id == summary.alert_id,
                 summary.position_no == 1))
             cond = []
+            if assignment == "mine":
+                cond.append(alerts.c.assignee.in_([ctx.username, ctx.user_id]))
+            elif assignment == "unassigned":
+                cond.append(or_(alerts.c.assignee.is_(None), alerts.c.assignee == ""))
+            elif assignment is not None:
+                raise ValueError("Invalid assignment")
             if status is not None:
                 cond.append(alerts.c.state == status)
             if severity is not None:
@@ -632,8 +663,13 @@ class InvestigationRepository:
                 order = (alerts.c.created_at.desc(), alerts.c.alert_id.desc(),
                          alerts.c.scope_id)
             total = conn.scalar(select(func.count()).select_from(source).where(*cond))
+            h = alert_history.c
+            reopen_count = select(func.count()).where(
+                h.scope_id == alerts.c.scope_id, h.alert_id == alerts.c.alert_id,
+                or_(h.state == "reopened", and_(h.previous == "resolved",
+                                                 h.state == "investigating"))).scalar_subquery()
             rows = conn.execute(
-                select(alerts, summary.score.label("alert_score"), summary.host_id,
+                select(alerts, summary.rule_ids, reopen_count.label("reopens"), summary.score.label("alert_score"), summary.host_id,
                        summary.command_redacted, summary.argv_redacted,
                        summary.raw_text_redacted, summary.occurred_at)
                 .select_from(source).where(*cond).order_by(*order)
@@ -645,6 +681,8 @@ class InvestigationRepository:
                                  else float(row["alert_score"]))
                 item["host_id"] = row["host_id"]
                 item["command"] = _masked_command(row)
+                item["reopen_count"] = row["reopens"]
+                item["rule_ids"] = row["rule_ids"] if isinstance(row["rule_ids"], list) else []
                 item["occurred_at"] = _iso(row["occurred_at"])
                 items.append(item)
             return {"items": items,
@@ -706,6 +744,8 @@ class InvestigationRepository:
             next_state = row["state"] if state is None else state
             if state is not None and state != row["state"] and state not in ALERT_TRANSITIONS[row["state"]]:
                 raise AccessFailure("INVALID_REQUEST", 422)
+            if workflow and assignee and assignee not in self._eligible(conn, ctx, row):
+                return _DENIED
             next_assignee = row["assignee"] if assignee is None else (assignee or None)
             now = self._store.now(conn)
             changed = conn.execute(update(alerts).where(
