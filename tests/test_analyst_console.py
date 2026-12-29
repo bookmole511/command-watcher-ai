@@ -62,7 +62,7 @@ class ConsoleTests(TestCase):
         page = self.page
         page.locator("#alert-rows tr").filter(has_text="useradd -m bob").locator("button").click()
         detail = page.locator("#detail")
-        self.expect(detail).to_contain_text("성공(0)")
+        self.expect(detail).to_contain_text("명령 성공")
         self.expect(detail).to_contain_text("KST")
         self.assertNotIn("al-dup", detail.inner_text())
         detail.locator("summary").first.click()
@@ -95,7 +95,7 @@ class ConsoleTests(TestCase):
                 page.select_option("#triage-status", "reopened")
                 page.click("#triage-form button")
                 self.expect(detail).to_contain_text("재개 1회")
-        self.expect(detail).to_contain_text("alice · 재개 → 해결")
+        self.expect(detail).to_contain_text("alice · 재개 → 종결")
         self.expect(detail).to_contain_text("계정 생성 명령")
         self.assertNotIn("POL-020", detail.inner_text())
 
@@ -239,7 +239,7 @@ class StaticConsoleTests(TestCase):
         self.assertIn(
             "<tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th>"
             "<th>심각도</th><th>상태</th><th>적중 규칙</th><th>담당자</th><th id=\"scope-column\" hidden>범위</th><th>근거</th></tr>", self.html)
-        self.assertIn("personLabel(item.assignee", self.js)
+        self.assertIn("assigneeLabel(item)", self.js)
         self.assertIn("item.host_id", self.js)
         self.assertIn("item.command", self.js)
         self.assertIn("item.occurred_at", self.js)
@@ -597,7 +597,7 @@ async function run(state, history) {
     def test_assignee_and_last_changer_with_self_marked(self):
         result = self.out["investigating"]
         self.assertIn("alice (나)", result["list"])       # own assignment
-        self.assertIn("담당자 없음", result["list"])        # unassigned
+        self.assertIn("기록 없음 (배정 상태인데 담당자 미기록)", result["list"])
         self.assertIn("담당자 bob", result["current"])     # other assignee
         self.assertIn("마지막 변경 bob", result["current"])
         self.assertIn("2026-12-29 02:03:04 UTC", result["current"])
