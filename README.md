@@ -70,6 +70,15 @@ Watcher 소유 테이블(인증·세션·권한·감사·사건과 조사 인덱
 | GET /api/v2/sessions/timeline | start, end 구간의 세션별 사건 타임라인 |
 | GET /api/v2/users/changes | baseline_start, baseline_end, evaluation_start, evaluation_end 구간별 계정 변화 |
 
+### 경보 처리 화면
+
+업데이트 전 Watcher 인증 DB를 백업하고 승인된 환경에서 `.venv/bin/python -m src.access.admin migrate`로 버전 2를 적용합니다. `watcher_alert_history`에 적용 이후의 상태 변경과 판단을 기록합니다. 이전 재개 횟수는 추정하지 않습니다. API와 정적 화면을 함께 갱신합니다. 이전 버전으로 복귀할 때 기록 테이블을 삭제하지 마세요.
+
+- 목록 점수는 해당 경보에 연결된 판정 중 최고 점수입니다. 동점이면 최근 실행, 판정 ID 내림차순으로 대표 행을 정합니다. 점수 필터와 정렬은 페이지를 나누기 전에 적용합니다. 상세는 최고 점수와 각 판정의 점수를 구분합니다.
+- 상태 저장은 assigner 권한이 필요합니다. 조사 중 저장 시 열린 사건이 없으면 생성하고, 열린 사건 한 건에 결론을 입력하고 해결로 저장하면 함께 닫습니다. 사건 쓰기는 동일 근거 전체에 investigator 권한도 필요합니다. 여러 사건은 개별 처리합니다. 재개는 경보를 다시 열며 재조사 시 이전 결론을 덮어쓰지 않습니다.
+- 통합 PATCH는 `workflow=true`, 경보 버전 및 상세에서 받은 `case_versions`를 사용합니다. 버전 충돌은 412로 거부하며 전체 변경을 취소합니다. 기존 독립 사건 API는 유지합니다.
+- 해결 시 정상·비정상 선택은 검토 후보 기록만 남깁니다. 후속 설계는 현재 읽기 권한과 삭제 대장을 다시 확인한 뒤 범위·규칙 버전·마스킹된 명령 유형별로 경보당 최신 유효 판단 한 건만 집계합니다. 재개 건은 제외합니다. 반복 정상은 오탐 통계와 만료 가능한 예외 또는 기준선 후보로 제안하고 독립 승인과 검증을 거칩니다. 비정상은 유사 경보 묶음의 검토 순서에만 반영할 계획입니다. 현재 통계·묶음·순위 조정은 미구현이며 점수, 정책, 학습 데이터는 수정하지 않습니다.
+
 로그인 이후 HTTP 요청의 `Authorization: Bearer <token>` 헤더에 토큰을 전달합니다. 토큰을 브라우저 영구 저장소에 넣지 않습니다. 토큰은 DB에 SHA-256 다이제스트로만 저장하고 세션 만료 및 권한 변경을 매 조회마다 검사합니다. 기본 바인딩은 루프백(127.0.0.1:8000)이며 원격 운영에선 배포 전에 내부 TLS와 전송 보안을 구성해야 합니다. `/` 는 인증된 경보·사건 화면이며 정적 자산은 `/static`에서만 제공합니다.
 
 D01 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d01_access.py -v`. D02 빠른 시험: `.venv/bin/python -m unittest discover -s tests -p test_d02_investigation.py -v`. 전체 레거시 회귀 시험에는 아래 개발 의존성이 추가로 필요합니다. 실제 MariaDB 통합 시험은 같은 서버에 이름이 `watcher_d01_test_`로 시작하는 두 개의 빈 테스트 DB를 준비하고, 로컬 `.env.d01-test`에 DB_NAME, WATCHER_AUTH_DB 및 접속 정보(해당 테스트 DB만 접근 가능한 계정)를 설정한 뒤 `.venv/bin/python -m unittest discover -s tests -p test_d01_mariadb.py -v`로 실행합니다. 테스트 전용 DB가 비어 있지 않으면 작업을 중단하며 운영 DB에는 테스트를 수행하지 않습니다.

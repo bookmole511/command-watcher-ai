@@ -118,8 +118,8 @@
             <div id="detail" tabindex="-1" class="card"></div>
             <div id="actions" hidden>
             <form id="triage-form" class="card">
-                <h2>처리 상태 변경</h2>
-                <p class="muted">정상 확인이면 메모 남기고 해결로. 비정상이면 사건 등록하면 경보가 자동으로 조사 중이 됩니다.</p>
+                <h2>경보 처리</h2>
+                <p class="muted">조사 중으로 저장하면 사건이 등록됩니다. 진행 중인 사건은 결론을 입력하고 해결로 저장하면 종료됩니다.</p>
                 <label for="triage-status">상태</label>
                 <select id="triage-status">
                     <option value="open">신규</option>
@@ -130,30 +130,26 @@
                 </select>
                 <label for="triage-notes">조사 메모</label>
                 <textarea id="triage-notes" rows="4" maxlength="4096"></textarea>
-                <div class="row"><button type="submit">상태 저장</button></div>
-            </form>
-            <form id="case-form" class="card">
-                <h2>사건 등록</h2>
-                <p class="muted">사건 등록은 근거를 고정하는 정식 조사 기록입니다. 결론을 등록하면 경보가 자동으로 해결됩니다.</p>
-                <label for="case-title">사건 제목</label>
-                <input required id="case-title" maxlength="256">
-                <label for="case-summary">사건 요약</label>
-                <textarea id="case-summary" rows="3" maxlength="4096"></textarea>
-                <div class="row"><button type="submit">사건 등록</button></div>
-                <p id="case-result" class="muted"></p>
-            </form>
-            <form id="case-close-form" class="card" hidden>
-                <h2>사건 결론</h2>
-                <p class="muted">사건 <span id="case-close-id"></span></p>
-                <label for="case-conclusion">결론</label>
-                <textarea id="case-conclusion" rows="3" maxlength="4096" required></textarea>
-                <div class="row"><button type="submit">사건 결론 등록</button></div>
+                <div id="resolution" hidden>
+                    <label for="feedback">판단 기록</label>
+                    <select id="feedback">
+                        <option value="">판단 보류</option>
+                        <option value="normal">정상 · 예외 검토 후보</option>
+                        <option value="abnormal">비정상 · 유사 경보 검토 후보</option>
+                    </select>
+                    <p class="muted">검토용으로만 기록하며 탐지와 학습에는 자동 반영하지 않습니다.</p>
+                    <div id="conclusion-field" hidden>
+                        <label for="case-conclusion">사건 결론</label>
+                        <textarea id="case-conclusion" rows="3" maxlength="4096"></textarea>
+                    </div>
+                </div>
+                <div class="row"><button type="submit">처리 저장</button></div>
             </form>
         </div>
         </section>
         </div>
     </main>
     <script src="/static/sanitize.js"></script>
-    <script src="/static/app.js"></script>
+    <script src="/static/app.js?v=review-2"></script>
 </body>
 </html>

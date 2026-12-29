@@ -71,13 +71,64 @@ class ConsoleTests(TestCase):
         page.click("#triage-form button")
         self.expect(page.locator("#status")).to_contain_text("저장")
         self.expect(page.locator("#detail img")).to_have_count(0)
-        page.fill("#case-summary", "합성 경보 확인")
-        page.click("#case-form button")
-        self.expect(page.locator("#case-result")).to_contain_text("근거")
-        self.expect(page.locator("#case-close-form")).to_be_visible()
-        page.fill("#case-conclusion", "합성 경보로 결론")
-        page.click("#case-close-form button")
-        self.expect(page.locator("#case-result")).to_contain_text("결론 등록 완료")
+        page.select_option("#triage-status", "investigating")
+        page.click("#triage-form button")
+        detail = page.locator("#detail")
+        self.expect(detail).to_contain_text("진행 중인 사건 있음")
+        for label in ("정상", "비정상"):
+            page.select_option("#triage-status", "resolved")
+            if label == "정상":
+                page.fill("#case-conclusion", "합성 경보로 결론")
+            page.select_option("#feedback", "normal" if label == "정상" else "abnormal")
+            page.click("#triage-form button")
+            self.expect(detail).to_contain_text(" · " + label + " (")
+            self.expect(detail).not_to_contain_text("진행 중인 사건 있음")
+            if label == "정상":
+                page.select_option("#triage-status", "reopened")
+                page.click("#triage-form button")
+                self.expect(detail).to_contain_text("재개 1회")
+        self.expect(detail).to_contain_text("alice · 재개 → 해결")
+        self.expect(detail).to_contain_text("계정 생성 명령")
+        self.assertNotIn("POL-020", detail.inner_text())
+
+    def test_sixty_alerts_pagination_and_representative_score(self):
+        class Sixty(alerts.D02InvestigationTests):
+            def setUp(self):
+                super().setUp()
+                with self.engine.begin() as conn:
+                    for i in range(60):
+                        key = f"row-{i}"
+                        self._event(conn, event_id=key, scope="a", host="h1", actor="x",
+                                    session=None, source=key,
+                                    occurred=alerts.NOW.replace(tzinfo=None))
+                        self._alert_bundle(
+                            conn, scope="a", event_id=key, detection_id=key, alert_id=key,
+                            publication=key if i else "pub.evt-dup.g-1",
+                            grouping=key, score=i / 100 if i else 0.34)
+
+        self.open_console(Sixty(), "alice")
+        page = self.page
+        rows = page.locator("#alert-rows tr")
+        self.expect(page.locator("#alert-count")).to_have_text("60")
+        page.select_option("#filter-sort", "score")
+        self.expect(rows.first.locator("td").nth(3)).to_have_text("91%")
+        scores = []
+        for count in (50, 10):
+            self.expect(rows).to_have_count(count)
+            for row in rows.all():
+                cells = row.locator("td").all_text_contents()
+                self.assertEqual(cells[:2], ["h1", "useradd -m bob"])
+                self.assertIn("UTC", cells[2])
+                scores.append(int(cells[3].rstrip("%")))
+            if count == 50:
+                page.click("#next")
+        self.assertEqual(scores, [91] + list(range(59, 0, -1)))
+        page.select_option("#filter-score", "high")
+        self.expect(rows).to_have_count(1)
+        rows.first.locator("button").click()
+        self.expect(page.locator("#detail h2")).to_contain_text("91%")
+        self.expect(page.locator("#detail .card").first).to_contain_text("91%")
+        self.expect(page.locator("#detail")).to_contain_text("34%")
 
     def test_scoped_queries_search_reports_and_expiry(self):
         from src.access.index_worker import run
@@ -194,27 +245,12 @@ class StaticConsoleTests(TestCase):
         self.assertNotIn("강제 경보", self.js)
         self.assertNotIn("score >= 0.6", self.js)
 
-    def test_help_text_and_case_close_form(self):
-        self.assertIn(
-            "정상 확인이면 메모 남기고 해결로. 비정상이면 사건 등록하면 "
-            "경보가 자동으로 조사 중이 됩니다.", self.html)
-        self.assertIn(
-            "사건 등록은 근거를 고정하는 정식 조사 기록입니다. "
-            "결론을 등록하면 경보가 자동으로 해결됩니다.", self.html)
-        self.assertIn('id="case-close-form"', self.html)
-        self.assertIn('id="case-close-id"', self.html)
+    def test_single_versioned_form(self):
+        self.assertEqual(self.html.count('id="triage-form"'), 1)
+        self.assertNotIn('id="case-form"', self.html)
         self.assertIn('id="case-conclusion"', self.html)
-        self.assertIn("사건 결론 등록", self.html)
-        self.assertIn('"/api/v2/cases/" + encodeURIComponent(currentCaseId)', self.js)
-        self.assertIn('method: "PATCH"', self.js)
-        self.assertIn('status: "closed"', self.js)
-        self.assertIn('summary: $("case-conclusion").value', self.js)
-        # The conclusion PATCH carries the case version seen at creation,
-        # so a stale conclusion is rejected instead of overwriting.
-        self.assertIn("currentCaseVersion = created.version", self.js)
-        self.assertIn("expected_version: currentCaseVersion", self.js)
-        self.assertIn("created.alert_state", self.js)
-        self.assertIn("closed.alert_states", self.js)
+        self.assertIn('case_versions: selected.case_versions', self.js)
+        self.assertIn('expected_version: selected.version', self.js)
 
     def test_write_403_keeps_list_and_detail(self):
         # Clearing is gated on GET; write 403s surface via errorText instead.
@@ -225,9 +261,9 @@ class StaticConsoleTests(TestCase):
             "권한이 없습니다. 상태 변경은 assigner, 사건 등록은 "
             "investigator 역할이 필요합니다.", self.js)
         self.assertIn("function errorText(err, fallback)", self.js)
-        for caller in ("saveTriage", "registerCase", "openAlert", "changePage"):
+        for caller in ("saveTriage", "openAlert", "changePage"):
             self.assertIn(caller, self.js)
-        self.assertGreaterEqual(self.js.count("errorText(err,"), 4)
+        self.assertGreaterEqual(self.js.count("errorText(err,"), 3)
 
     def test_setup_accounts_grants_assigner(self):
         self.assertIn(

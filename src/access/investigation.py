@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from src.api.access import AccessFailure, AccessStore, Identity, READ_ROLES
 from src.access.schema import (
-    alert_events, alert_notes, alerts, case_evidence, cases, detection_explanations,
+    alert_history, users, alert_events, alert_notes, alerts, case_evidence, cases, detection_explanations,
     detections, events, index_deletions, rule_hits,
 )
 
@@ -518,6 +518,24 @@ class InvestigationRepository:
             })
         return evidence
 
+    @staticmethod
+    def _record(conn, ctx, row, state, now, feedback=None):
+        if row["state"] != state or feedback:
+            conn.execute(insert(alert_history).values(
+                scope_id=row["scope_id"], alert_id=row["alert_id"],
+                version=int(row["lock_version"]) + 1, user_id=ctx.user_id,
+                previous=row["state"], state=state, changed_at=now, feedback=feedback))
+
+    @staticmethod
+    def _open_cases(conn, row, *, lock=False):
+        linked = select(case_evidence.c.case_id).where(
+            case_evidence.c.scope_id == row["scope_id"],
+            case_evidence.c.alert_id == row["alert_id"])
+        query = select(cases).where(
+            cases.c.scope_id == row["scope_id"], cases.c.case_id.in_(linked),
+            cases.c.status != "closed").order_by(cases.c.case_id)
+        return conn.execute(query.with_for_update() if lock else query).mappings().all()
+
     def _alert_public(self, conn, ctx, row, *, roles, include_evidence=False):
         payload = {
             "alert_id": row["alert_id"],
@@ -535,44 +553,20 @@ class InvestigationRepository:
         }
         if include_evidence:
             payload["evidence"] = self._evidence(conn, ctx, row["scope_id"], row["alert_id"], roles=roles)
+            payload["score"] = max((item["detection"]["score"] for item in payload["evidence"]
+                                    if item["detection"]["score"] is not None), default=None)
+            h = alert_history.c
+            changes = conn.execute(select(alert_history, users.c.username)
+                .outerjoin(users, users.c.user_id == h.user_id)
+                .where(h.scope_id == row["scope_id"], h.alert_id == row["alert_id"])
+                .order_by(h.version)).mappings()
+            payload["history"] = [
+                dict(previous=c["previous"], state=c["state"], by=c["username"],
+                     at=_iso(c["changed_at"]), feedback=c["feedback"]) for c in changes]
+            payload["case_versions"] = {
+                c["case_id"]: c["version"] for c in self._open_cases(conn, row)
+                if self._case_visible(conn, ctx, c)}
         return payload
-
-    def _alert_summaries(self, conn, ctx, page_keys):
-        """Representative-evidence summary for one page of visible alerts.
-
-        Only the page's (scope_id, alert_id) pairs are queried, still under
-        the READ grant terms. The representative detection is the
-        highest-score one, ties broken by latest occurred_at.
-        """
-        if not page_keys:
-            return {}
-        pairs = or_(*[and_(alert_events.c.scope_id == scope,
-                           alert_events.c.alert_id == alert_id)
-                      for scope, alert_id in page_keys])
-        rows = conn.execute(
-            select(alert_events.c.scope_id, alert_events.c.alert_id,
-                   detections.c.score, events.c.host_id,
-                   events.c.command_redacted, events.c.argv_redacted,
-                   events.c.raw_text_redacted, events.c.occurred_at)
-            .select_from(alert_events.join(
-                detections, and_(detections.c.scope_id == alert_events.c.scope_id,
-                                 detections.c.detection_id == alert_events.c.detection_id)
-            ).join(
-                events, and_(events.c.scope_id == detections.c.scope_id,
-                             events.c.event_id == detections.c.event_id)
-            )).where(pairs, _grant_terms(ctx, READ_ROLES))
-        ).mappings().all()
-        best = {}
-        for row in rows:
-            key = (row["scope_id"], row["alert_id"])
-            rank = (row["score"] if row["score"] is not None else float("-inf"),
-                    row["occurred_at"])
-            if key not in best or rank > best[key][0]:
-                best[key] = (rank, row)
-        return {key: {"host_id": row["host_id"],
-                      "command": _masked_command(row),
-                      "occurred_at": _iso(row["occurred_at"])}
-                for key, (_rank, row) in best.items()}
 
     def list_alerts(self, *, status=None, severity=None, scope_id=None, host_id=None,
                     actor_id=None, limit=50, offset=0, score_min=None, score_max=None,
@@ -600,44 +594,38 @@ class InvestigationRepository:
             visible = self._visible_alert_ids(
                 ctx, roles=READ_ROLES, scope_id=scope_id, host_id=host_id, actor_id=actor_id
             ).subquery()
-            # Alert score = max detection score among linked detections.
-            # The aggregate is joined to the already-authorized visible set
-            # (every linked event of a visible alert is grant-covered), and
-            # filtering/sorting happen in SQL before pagination.
-            # A second copy of the visible set: one subquery object cannot
-            # be joined twice under a single alias.
-            visible_for_agg = self._visible_alert_ids(
-                ctx, roles=READ_ROLES, scope_id=scope_id, host_id=host_id, actor_id=actor_id
-            ).subquery()
-            score_agg = (
-                select(alert_events.c.scope_id, alert_events.c.alert_id,
-                       func.max(detections.c.score).label("score"))
-                .select_from(alert_events.join(
-                    detections, and_(detections.c.scope_id == alert_events.c.scope_id,
-                                     detections.c.detection_id == alert_events.c.detection_id)
-                ).join(
-                    visible_for_agg,
-                    and_(visible_for_agg.c.scope_id == alert_events.c.scope_id,
-                         visible_for_agg.c.alert_id == alert_events.c.alert_id)
-                )).group_by(alert_events.c.scope_id, alert_events.c.alert_id)
-            ).subquery()
-            source = alerts.join(
-                visible, and_(alerts.c.scope_id == visible.c.scope_id,
-                              alerts.c.alert_id == visible.c.alert_id)
-            ).outerjoin(
-                score_agg, and_(alerts.c.scope_id == score_agg.c.scope_id,
-                                alerts.c.alert_id == score_agg.c.alert_id))
+            # Select one authorized evidence row before filtering/paging.
+            # Both SQLite and MariaDB support ROW_NUMBER. Never take host,
+            # command or timestamp from a different event than the score.
+            link, det, ev = alert_events.c, detections.c, events.c
+            rank = func.row_number().over(
+                partition_by=(link.scope_id, link.alert_id),
+                order_by=(det.score.desc(), ev.occurred_at.desc(), det.detection_id.desc()))
+            ranked = (select(link.scope_id, link.alert_id, det.score, ev.host_id,
+                             ev.command_redacted, ev.argv_redacted, ev.raw_text_redacted,
+                             ev.occurred_at, rank.label("position_no"))
+                      .select_from(alert_events.join(detections, and_(
+                          link.scope_id == det.scope_id, link.detection_id == det.detection_id))
+                          .join(events, and_(ev.scope_id == det.scope_id,
+                                            ev.event_id == det.event_id))
+                          .join(visible, and_(visible.c.scope_id == link.scope_id,
+                                             visible.c.alert_id == link.alert_id)))
+                      .where(_grant_terms(ctx, READ_ROLES))).subquery()
+            summary = ranked.c
+            source = alerts.join(ranked, and_(
+                alerts.c.scope_id == summary.scope_id, alerts.c.alert_id == summary.alert_id,
+                summary.position_no == 1))
             cond = []
             if status is not None:
                 cond.append(alerts.c.state == status)
             if severity is not None:
                 cond.append(alerts.c.severity == severity)
             if score_min is not None:
-                cond.append(score_agg.c.score >= score_min)
+                cond.append(summary.score >= score_min)
             if score_max is not None:
-                cond.append(score_agg.c.score <= score_max)
+                cond.append(summary.score <= score_max)
             if sort == "score":
-                order = (score_agg.c.score.is_(None).asc(), score_agg.c.score.desc(),
+                order = (summary.score.is_(None).asc(), summary.score.desc(),
                          alerts.c.created_at.desc(), alerts.c.alert_id.desc(),
                          alerts.c.scope_id)
             else:
@@ -645,20 +633,19 @@ class InvestigationRepository:
                          alerts.c.scope_id)
             total = conn.scalar(select(func.count()).select_from(source).where(*cond))
             rows = conn.execute(
-                select(alerts, score_agg.c.score.label("alert_score"))
+                select(alerts, summary.score.label("alert_score"), summary.host_id,
+                       summary.command_redacted, summary.argv_redacted,
+                       summary.raw_text_redacted, summary.occurred_at)
                 .select_from(source).where(*cond).order_by(*order)
                 .limit(limit).offset(offset)).mappings().all()
-            summaries = self._alert_summaries(
-                conn, ctx, [(row["scope_id"], row["alert_id"]) for row in rows])
             items = []
             for row in rows:
                 item = self._alert_public(conn, ctx, row, roles=READ_ROLES)
-                summary = summaries.get((row["scope_id"], row["alert_id"]), {})
                 item["score"] = (None if row["alert_score"] is None
                                  else float(row["alert_score"]))
-                item["host_id"] = summary.get("host_id")
-                item["command"] = summary.get("command")
-                item["occurred_at"] = summary.get("occurred_at")
+                item["host_id"] = row["host_id"]
+                item["command"] = _masked_command(row)
+                item["occurred_at"] = _iso(row["occurred_at"])
                 items.append(item)
             return {"items": items,
                     "total": int(total or 0), "limit": limit, "offset": offset}
@@ -689,7 +676,11 @@ class InvestigationRepository:
         return self._run("alerts.triage.recheck", read, roles=READ_ROLES, require_roles=TRIAGE_ROLES)
 
     def patch_alert(self, alert_id, *, expected_version, state=None, notes=None,
-                    assignee=None, scope_id=None):
+                    assignee=None, scope_id=None, workflow=False,
+                    case_versions=None, conclusion=None, feedback=None):
+        conclusion = (conclusion or "").strip()
+        if (feedback or conclusion) and (not workflow or state != "resolved"):
+            raise AccessFailure("INVALID_REQUEST", 422)
         if not _identifier(alert_id):
             def deny(conn, ctx):
                 return _MISSING
@@ -724,6 +715,43 @@ class InvestigationRepository:
                      updated_at=now))
             if changed.rowcount != 1:
                 return _PRECONDITION
+            # Raise on any failure after the alert CAS so the entire write rolls back.
+            if workflow and next_state in ("investigating", "resolved"):
+                active = self._open_cases(conn, row, lock=True)
+                if {c["case_id"]: c["version"] for c in active} != (case_versions or {}):
+                    raise AccessFailure("PRECONDITION_FAILED", 412)
+                creating = next_state == "investigating" and not active
+                closing = next_state == "resolved" and active
+                if creating or closing:
+                    linked = self._linked_events(conn, row["scope_id"], alert_id)
+                    if not self._covers_all_events(ctx, linked, CASE_WRITE_ROLES):
+                        raise AccessFailure("ACCESS_DENIED", 403)
+                if creating:
+                    self._snapshot_case(conn, ctx, row, "경보 조사", notes or "",
+                                        None, next_assignee)
+                    self._store.audit(conn, operation="cases.create", outcome="success",
+                                      reason=None, request_id=self._request_id, user_id=ctx.user_id)
+                if closing:
+                    if not conclusion or len(active) != 1:
+                        raise AccessFailure("INVALID_REQUEST", 422)
+                    case = active[0]
+                    evidence = self._case_visible(conn, ctx, case)
+                    if not evidence or any(e["alert_id"] != alert_id or
+                            e["event_id"] not in {x["event_id"] for x in linked}
+                            for e in evidence):
+                        raise AccessFailure("ACCESS_DENIED", 403)
+                    result = conn.execute(update(cases).where(
+                        cases.c.scope_id == row["scope_id"], cases.c.case_id == case["case_id"],
+                        cases.c.version == case["version"]).values(
+                            status="closed", summary=conclusion, updated_at=now,
+                            version=case["version"] + 1))
+                    if result.rowcount != 1:
+                        raise AccessFailure("PRECONDITION_FAILED", 412)
+                    self._store.audit(conn, operation="cases.update", outcome="success",
+                                      reason=None, request_id=self._request_id, user_id=ctx.user_id)
+                elif conclusion:
+                    raise AccessFailure("INVALID_REQUEST", 422)
+            self._record(conn, ctx, row, next_state, now, feedback)
             if notes is not None:
                 existing = conn.scalar(select(alert_notes.c.alert_id).where(
                     alert_notes.c.scope_id == row["scope_id"],
@@ -826,6 +854,45 @@ class InvestigationRepository:
             "evidence": evidence,
         }
 
+    def _snapshot_case(self, conn, ctx, row, title, summary, severity, assignee):
+        evidence = self._evidence(conn, ctx, row["scope_id"], row["alert_id"], roles=READ_ROLES)
+        if not evidence:
+            raise AccessFailure("OBJECT_NOT_FOUND", 404)
+        now = self._store.now(conn)
+        case_id = str(uuid4())
+        conn.execute(insert(cases).values(
+            case_id=case_id, scope_id=row["scope_id"], title=title, summary=summary,
+            status="open", severity=severity or row["severity"],
+            assignee=assignee or row["assignee"], owner_id=ctx.user_id,
+            created_by=ctx.user_id, version=1, created_at=now, updated_at=now))
+        for index, item in enumerate(evidence, start=1):
+            snapshot = {
+                "alert_id": row["alert_id"],
+                "scope_id": row["scope_id"],
+                "severity": row["severity"],
+                "state": row["state"],
+                "version": int(row["lock_version"]),
+                "detection": item["detection"],
+                "event": item["event"],
+                "rule_hits": item["rule_hits"],
+                # Point-in-time copy: the stored snapshot is immutable,
+                # so later explanation updates or deletion requests do
+                # not rewrite it. Case responses still reauthorize this
+                # copy against the deletion ledger (see _case_public).
+                # See docs/E03_EXPLANATIONS.md.
+                "explanation": item["explanation"],
+            }
+            evidence_id = str(uuid4())
+            try:
+                conn.execute(insert(case_evidence).values(
+                    evidence_id=evidence_id, case_id=case_id, scope_id=row["scope_id"],
+                    alert_id=row["alert_id"], detection_id=item["detection"]["detection_id"],
+                    event_id=item["event"]["event_id"], timeline_order=index,
+                    reason="alert_registration", snapshot=snapshot, created_at=now))
+            except IntegrityError:
+                raise AccessFailure("INVALID_REQUEST", 422) from None
+        return case_id, now
+
     def create_case(self, *, alert_id, title, summary, scope_id=None, severity=None,
                     assignee=None):
         if not _identifier(alert_id) or not isinstance(title, str) or not title.strip() or title != title.strip():
@@ -842,42 +909,7 @@ class InvestigationRepository:
                                         write_roles=CASE_WRITE_ROLES, lock=True)
             if row is _MISSING or row is _DENIED:
                 return row
-            evidence = self._evidence(conn, ctx, row["scope_id"], row["alert_id"], roles=READ_ROLES)
-            if not evidence:
-                return _MISSING
-            now = self._store.now(conn)
-            case_id = str(uuid4())
-            conn.execute(insert(cases).values(
-                case_id=case_id, scope_id=row["scope_id"], title=title, summary=summary,
-                status="open", severity=severity or row["severity"],
-                assignee=assignee or row["assignee"], owner_id=ctx.user_id,
-                created_by=ctx.user_id, version=1, created_at=now, updated_at=now))
-            for index, item in enumerate(evidence, start=1):
-                snapshot = {
-                    "alert_id": row["alert_id"],
-                    "scope_id": row["scope_id"],
-                    "severity": row["severity"],
-                    "state": row["state"],
-                    "version": int(row["lock_version"]),
-                    "detection": item["detection"],
-                    "event": item["event"],
-                    "rule_hits": item["rule_hits"],
-                    # Point-in-time copy: the stored snapshot is immutable,
-                    # so later explanation updates or deletion requests do
-                    # not rewrite it. Case responses still reauthorize this
-                    # copy against the deletion ledger (see _case_public).
-                    # See docs/E03_EXPLANATIONS.md.
-                    "explanation": item["explanation"],
-                }
-                evidence_id = str(uuid4())
-                try:
-                    conn.execute(insert(case_evidence).values(
-                        evidence_id=evidence_id, case_id=case_id, scope_id=row["scope_id"],
-                        alert_id=row["alert_id"], detection_id=item["detection"]["detection_id"],
-                        event_id=item["event"]["event_id"], timeline_order=index,
-                        reason="alert_registration", snapshot=snapshot, created_at=now))
-                except IntegrityError:
-                    raise AccessFailure("INVALID_REQUEST", 422) from None
+            case_id, now = self._snapshot_case(conn, ctx, row, title, summary, severity, assignee)
             # Registering a case starts investigation of its alert. The
             # snapshot above keeps the pre-sync state (point-in-time copy);
             # an already-investigating/resolved alert is left untouched.
@@ -892,6 +924,7 @@ class InvestigationRepository:
                          updated_at=now))
                 if changed.rowcount != 1:
                     return _PRECONDITION
+                self._record(conn, ctx, row, "investigating", now)
                 alert_state = "investigating"
                 alert_version += 1
             self._store.audit(conn, operation="cases.create", outcome="success", reason=None,
@@ -1006,6 +1039,7 @@ class InvestigationRepository:
                                  updated_at=now))
                         if moved.rowcount != 1:
                             return _PRECONDITION
+                        self._record(conn, ctx, alert_row, target, now)
                         state, version = target, version + 1
                 alert_states.append({"alert_id": alert_id, "state": state,
                                      "version": version})
