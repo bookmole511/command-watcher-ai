@@ -17,6 +17,10 @@ MAX_BODY_BYTES = 8192
 
 
 class AlertPatchRequest(BaseModel):
+    workflow: bool = False
+    conclusion: str | None = Field(default=None, max_length=4096)
+    feedback: str | None = Field(default=None, pattern="^(normal|abnormal)$")
+    case_versions: dict[str, int] | None = None
     expected_version: int | None = Field(default=None, ge=1)
     version: int | None = Field(default=None, ge=1)
     state: str | None = Field(default=None, max_length=16)
@@ -207,7 +211,9 @@ def create_investigation_router():
         expected = _expected_version(_parse_if_match(request.headers.get("if-match")), body)
         payload = investigation_for(request).patch_alert(
             alert_id, expected_version=expected, state=_triage_state(body), notes=body.notes,
-            assignee=body.assignee, scope_id=scope_id)
+            assignee=body.assignee, scope_id=scope_id,
+            workflow=body.workflow, conclusion=body.conclusion, feedback=body.feedback,
+            case_versions=body.case_versions)
         return JSONResponse(content=payload, headers={"ETag": f'"{payload["version"]}"'})
 
     @router.post("/cases")

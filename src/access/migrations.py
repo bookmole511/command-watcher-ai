@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from sqlalchemy import Column, Integer, MetaData, Table, inspect, select, text
 
 from src.access.schema import (
-    AUTH_SCHEMA, OPTIONS, UTC_DT, auth_metadata,
+    AUTH_SCHEMA, OPTIONS, UTC_DT, auth_metadata, alert_history,
     ensure_case_evidence_immutable, index_metadata,
 )
 
@@ -60,9 +60,14 @@ def _migration_001(connection):
     ensure_case_evidence_immutable(connection)
 
 
+def _migration_002(connection):
+    alert_history.create(connection, checkfirst=True)
+
+
 # Append-only. Versions must be strictly increasing.
 MIGRATIONS = (
     (1, "baseline_auth_and_index_tables", _migration_001),
+    (2, "alert_history", _migration_002),
 )
 
 

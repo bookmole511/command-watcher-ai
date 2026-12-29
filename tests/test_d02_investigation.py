@@ -155,6 +155,41 @@ class D02InvestigationTests(unittest.TestCase):
     def headers(self, token):
         return {"Authorization": "Bearer " + token}
 
+    def test_workflow_requires_both_grants_and_rolls_back(self):
+        from src.access.schema import grants
+        with self.engine.connect() as conn:
+            grant_id = conn.scalar(select(grants.c.grant_id).where(
+                grants.c.user_id == self.alice, grants.c.role == "investigator"))
+        self.store.revoke_grant(grant_id)
+        h = self.headers(self.login())
+        url = "/api/v2/alerts/al-dup?scope_id=a"
+        result = self.client.patch(url, headers=h, json={
+            "expected_version": 1, "workflow": True, "status": "investigating"})
+        self.assertEqual(result.status_code, 403)
+        detail = self.client.get(url, headers=h).json()
+        self.assertEqual((detail["version"], detail["history"], detail["case_versions"]),
+                         (1, [], {}))
+
+    def test_workflow_atomic_close_and_version_fence(self):
+        url = "/api/v2/alerts/al-dup?scope_id=a"
+        h = self.headers(self.login())
+        def patch(version, status, **kw):
+            return self.client.patch(url, headers=h, json=dict(
+                workflow=True, expected_version=version, status=status, **kw))
+        detail = patch(1, "investigating").json()
+        cases = detail["case_versions"]
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(patch(1, "investigating").status_code, 412)
+        self.assertEqual(patch(2, "resolved", case_versions=cases).status_code, 422)
+        self.assertEqual(patch(2, "resolved", conclusion="done").status_code, 412)
+        self.assertEqual(self.client.get(url, headers=h).json(), detail)
+        result = patch(2, "resolved", conclusion="done", case_versions=cases, feedback="normal")
+        self.assertEqual(result.status_code, 200)
+        case = self.client.get("/api/v2/cases/" + next(iter(cases)), headers=h).json()
+        self.assertEqual((case["status"], case["summary"]), ("closed", "done"))
+        self.assertEqual([x["state"] for x in result.json()["history"]],
+                         ["investigating", "resolved"])
+
     def test_e2e_duplicate_event_single_alert_triage_and_case(self):
         token = self.login()
         h = self.headers(token)

@@ -155,7 +155,8 @@ class D01AccessTests(unittest.TestCase):
         # Separate logical metadata and namespace; production provisioning
         # creates only watcher-owned tables and never modifies detector tables.
         self.assertNotIn("events",auth_metadata.tables)
-        self.assertEqual(len(auth_metadata.tables),9)
+        self.assertEqual(len(auth_metadata.tables), 10)
+        self.assertIn(f"{AUTH_SCHEMA}.watcher_alert_history", auth_metadata.tables)
         for table in auth_metadata.tables.values():
             sql=str(CreateTable(table).compile(dialect=mysql.dialect()))
             self.assertIn("InnoDB",sql)
