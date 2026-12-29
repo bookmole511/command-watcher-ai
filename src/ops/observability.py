@@ -214,6 +214,25 @@ def refresh_components(app, engine=None) -> dict[str, ComponentStatus]:
     return statuses
 
 
+def ensure_index_tables(engine) -> bool:
+    """Create Watcher index tables (incl. the deletion ledger) if absent.
+
+    Explanation display fails closed with ``deletion_ledger_unavailable``
+    when ``index_deletions`` is missing. That table was only created by
+    the index worker, so deployments without the worker silently lost
+    every explanation. App startup now bootstraps the tables itself;
+    a failure here leaves the fail-closed behavior untouched.
+    """
+    if engine is None:
+        return False
+    try:
+        from src.access.schema import index_metadata
+        index_metadata.create_all(engine, checkfirst=True)
+    except Exception:
+        return False
+    return True
+
+
 async def run_startup_sequence(app) -> dict[str, ComponentStatus]:
     """Run DB -> vector -> detection -> API -> optional at app startup."""
     apply_offline_env()
@@ -226,6 +245,7 @@ async def run_startup_sequence(app) -> dict[str, ComponentStatus]:
             app.state.startup_engine = engine
         except Exception:
             engine = None
+    app.state.index_tables_ready = ensure_index_tables(engine)
     statuses = _probe_chain(app, engine)
     # Optional is independent: its failure degrades only itself, and it
     # is still probed when an earlier chain stage failed.
