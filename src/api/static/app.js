@@ -5,6 +5,170 @@
   var resetting = false;
   var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
 
+  const labels = {
+    open: "신규", assigned: "배정", investigating: "조사 중", resolved: "해결", reopened: "재개",
+    Low: "낮음", Medium: "보통", High: "높음", Critical: "긴급",
+    generated: "생성 완료", queued: "대기", running: "생성 중", unavailable: "사용 불가",
+    deferred_capacity: "용량 보류 · 고정 근거", busy: "처리 지연 · 고정 근거",
+    fallback: "고정 근거", dead: "재시도 종료 · 고정 근거"
+  };
+
+  function label(value) {
+    return Object.hasOwn(labels, value) ? labels[value] : value;
+  }
+
+  let view = "alerts";
+  let requestId = 0;
+  let offset = 0;
+  let listId = 0;
+  let detailId = 0;
+  const titles = {
+    analysis: ["명령 분석", "기간과 조회 대상을 적으세요. 날짜는 UTC 기준입니다.", "분석할 질문"],
+    search: ["의미 검색", "권한이 있는 이벤트 중 유사한 명령을 최대 6건 표시합니다.", "검색어"],
+    reports: ["감사·추천", "기간을 지정하지 않으면 최근 30일을 조회합니다.", ""]
+  };
+  const columns = {
+    occurred_at: "실행 시각 (UTC)", timestamp: "시각 (UTC)", scope_id: "범위",
+    host_id: "호스트", user_name: "사용자", actor_id: "계정", command: "명령",
+    exit_code: "종료 코드", event_count: "건수", user_count: "사용자 수",
+    unknown_exit: "종료 미상", excluded_raw_text: "문자열 제외", failed_count: "실패",
+    command_count: "명령 수", client_ip: "접속 IP", access_count: "접속 수",
+    rule_id: "규칙", severity: "심각도", total_events: "전체", matched_events: "적중 이벤트",
+    rule_hit_count: "규칙 적중", score: "준수 점수", quarantined_events: "격리",
+    success_count: "성공", failure_count: "실패", unknown: "미상",
+    success_rate_display: "성공률", similarity: "유사도", event_id: "이벤트 ID"
+  };
+
+  function selectView(name) {
+    view = name;
+    requestId++;
+    $("request").reset();
+    $("run").disabled = false;
+    $("results").replaceChildren();
+    $("examples").replaceChildren();
+    setStatus("");
+    document.querySelectorAll("[data-view]").forEach(button => {
+      button.setAttribute("aria-pressed", String(button.dataset.view === name));
+    });
+    $("alerts").hidden = name !== "alerts";
+    $("workspace").hidden = name === "alerts";
+    if (name === "alerts") return;
+    const report = name === "reports";
+    $("report-fields").hidden = !report;
+    $("question").hidden = report;
+    $("query").required = !report;
+    $("scope-field").hidden = name !== "search";
+    [$("heading").textContent, $("hint").textContent, $("prompt").textContent] = titles[name];
+    if (name === "analysis") {
+      for (const sample of ["어제 실패 건수", "최근 7일 로그", "종료 코드 미상"]) {
+        const button = textNode("button", sample);
+        button.type = "button";
+        button.className = "secondary";
+        button.onclick = () => { $("query").value = sample; $("query").focus(); };
+        $("examples").appendChild(button);
+      }
+    }
+  }
+
+  // Only documented public columns. Never render arbitrary response objects.
+  function table(rows, keys = Object.keys(columns)) {
+    if (!rows.length) return;
+    const fields = keys.filter(key => rows.some(row => Object.hasOwn(row, key)));
+    if (!fields.length) return;
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    const grid = document.createElement("table");
+    const header = grid.createTHead().insertRow();
+    for (const key of fields) header.appendChild(textNode("th", columns[key]));
+    const body = grid.createTBody();
+    for (const row of rows) {
+      const tr = body.insertRow();
+      for (const key of fields) {
+        const val = row[key];
+        tr.insertCell().textContent = val == null || typeof val === "object" ? "미상" : String(val);
+      }
+    }
+    wrap.appendChild(grid);
+    $("results").appendChild(wrap);
+  }
+
+  function renderResults(data) {
+    const root = $("results");
+    root.replaceChildren();
+    if (data.status === "clarification_needed") {
+      root.textContent = "질문을 해석하지 못했습니다. 기간과 조회 대상을 구체적으로 지정하세요.";
+      return;
+    }
+    if (!["complete", "empty"].includes(data.status)) throw new Error();
+    root.appendChild(textNode("h2", data.status === "empty" ? "조건에 맞는 결과가 없습니다." :
+      "조회 결과 · " + data.result_count + "건"));
+    if (data.start_utc && data.end_utc_exclusive) {
+      root.appendChild(textNode("p", data.start_utc + " ~ " + data.end_utc_exclusive + " (종료 시각 제외)"));
+    }
+    if (data.analysis_id) root.appendChild(textNode("p", "분석 ID " + data.analysis_id));
+    const audit = data.compliance;
+    const rec = data.recommendation;
+    if (audit || rec) {
+      root.appendChild(textNode("p", data.summary));
+      const stats = (audit || rec).summary_stats;
+      if (audit) {
+        table([audit], ["score", "total_events", "matched_events", "rule_hit_count", "quarantined_events"]);
+        table(audit.violations || []);
+      } else {
+        table([stats], ["total_events", "success_count", "failure_count", "unknown", "success_rate_display"]);
+        root.appendChild(textNode("h3", "허용 범위의 추천 명령"));
+        if (!rec.global_top_reliable.length) root.appendChild(textNode("p", "추천 기준에 맞는 명령이 없습니다."));
+        table(rec.global_top_reliable);
+      }
+    } else if (view === "search") {
+      table(data.items.map(item => {
+        const {scope_id, event_id, host_id, actor_id, occurred_at_ts} = item.metadata;
+        return {scope_id, event_id, host_id, actor_id, command: item.content,
+          occurred_at: new Date(occurred_at_ts * 1000).toISOString(),
+          similarity: item.similarity_score.toFixed(3)};
+      }));
+    } else {
+      table(data.items);
+    }
+  }
+
+  async function submitRequest(event) {
+    event.preventDefault();
+    const id = ++requestId;
+    const root = $("results");
+    const search = view === "search";
+    const payload = {query: $("query").value.trim()};
+    if (view === "reports") {
+      const start = $("from").value, end = $("until").value;
+      if ((start && !end) || (!start && end) || start > end) {
+        root.textContent = "시작일과 종료일을 순서대로 모두 지정하세요.";
+        return;
+      }
+      payload.query = (start ? start + " ~ " + end + " " : "") + $("kind").value;
+    }
+    if (!payload.query) {
+      root.textContent = "조회할 내용을 입력하세요.";
+      return;
+    }
+    if (search && $("scope").value.trim()) payload.scope_id = $("scope").value.trim();
+    root.textContent = "조회 중…";
+    $("run").disabled = true;
+    try {
+      const data = await api(search ? "/api/v2/investigations/search" : "/api/v2/analyses", {
+        method: "POST", headers: authHeaders({"Content-Type": "application/json"}),
+        body: JSON.stringify(payload)
+      });
+      if (id === requestId) renderResults(data);
+    } catch (err) {
+      if (id !== requestId || ignoreFailure(err)) return;
+      root.textContent = err.status === 403 ? "조회 권한이 없습니다." :
+        err.status === 422 ? "입력 형식을 확인하세요." :
+        "자료를 확인할 수 없어 판정할 수 없습니다. 잠시 후 다시 시도하세요.";
+    } finally {
+      if (id === requestId) $("run").disabled = false;
+    }
+  }
+
   function $(id) { return document.getElementById(id); }
 
   function setStatus(message, isError) {
@@ -40,7 +204,7 @@
       token = null;
       selected = null;
       clearSessionUi();
-      setStatus("Authentication required.", true);
+      setStatus("로그인이 필요합니다.", true);
     } finally {
       resetting = false;
     }
@@ -63,10 +227,15 @@
     if (gen !== sessionGen) throw staleError();
     if (response.status === 401) {
       resetOnUnauthorized();
-      var unauthorized = new Error(body && body.message ? body.message : "Authentication required.");
+      var unauthorized = new Error(body && body.message ? body.message : "로그인이 필요합니다.");
       unauthorized.status = 401;
       unauthorized.code = body && body.code;
       throw unauthorized;
+    }
+    if (response.status === 403) {
+      clearDetail();
+      $("alert-rows").replaceChildren();
+      $("alert-count").textContent = "—";
     }
     if (!response.ok) {
       var message = body && body.message ? body.message : "Request failed.";
@@ -79,22 +248,31 @@
   }
 
   function showApp(visible) {
+    $("welcome").hidden = visible;
     $("login-card").classList.toggle("hidden", visible);
     $("app-card").classList.toggle("hidden", !visible);
     $("session-actions").classList.toggle("hidden", !visible);
   }
 
   function clearDetail() {
+    detailId++;
     selected = null;
+    $("actions").hidden = true;
+    $("case-summary").value = "";
+    $("case-result").textContent = "";
     $("detail").replaceChildren();
     var empty = document.createElement("p");
     empty.className = "muted";
-    empty.textContent = "Select an alert to inspect evidence.";
+    empty.textContent = "경보 목록에서 상세 보기를 선택하면 근거가 표시됩니다.";
     $("detail").appendChild(empty);
   }
 
   function clearSessionUi() {
     token = null;
+    offset = 0;
+    listId++;
+    selectView("alerts");
+    $("page").textContent = "";
     $("who").textContent = "";
     $("password").value = "";
     $("alert-rows").replaceChildren();
@@ -150,12 +328,14 @@
       var me = await api("/api/v2/auth/me", { headers: authHeaders() });
       $("who").textContent = me.username + " (" + me.roles.join(", ") + ")";
       showApp(true);
-      await refreshAlerts();
-      setStatus("Signed in.");
+      setStatus("로그인했습니다.");
+      try { await refreshAlerts(); } catch (err) {
+        if (!ignoreFailure(err)) setStatus("경보 목록을 불러오지 못했습니다.", true);
+      }
     } catch (err) {
       if (ignoreFailure(err)) return;
       clearSessionUi();
-      setStatus(err.message, true);
+      setStatus("요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
     }
   }
 
@@ -165,7 +345,7 @@
     clearSessionUi();
     $("username").value = "";
     var failed = false;
-    var message = "Signed out.";
+    var message = "로그아웃했습니다.";
     try {
       if (previous) {
         var response = await fetch("/api/v2/auth/logout", {
@@ -174,36 +354,46 @@
         });
         if (!response.ok) {
           failed = true;
-          message = "Sign out failed. Local session cleared.";
+          message = "서버 로그아웃에 실패해 화면에서 세션을 지웠습니다. Sign out failed. Local session cleared.";
         }
       }
     } catch (err) {
       failed = true;
-      message = "Sign out failed. Local session cleared.";
+      message = "서버 로그아웃에 실패해 화면에서 세션을 지웠습니다. Sign out failed. Local session cleared.";
     }
     if (gen !== sessionGen) return;
     setStatus(message, failed);
   }
 
   async function refreshAlerts() {
-    var params = new URLSearchParams();
+    const current = ++listId;
+    var params = new URLSearchParams({limit: 50, offset});
+    $("alert-rows").replaceChildren();
+    $("alert-count").textContent = "—";
+    $("page").textContent = "";
+    $("prev").disabled = $("next").disabled = true;
     if ($("filter-status").value) params.set("status", $("filter-status").value);
     if ($("filter-severity").value) params.set("severity", $("filter-severity").value);
     var data = await api("/api/v2/alerts?" + params.toString(), { headers: authHeaders() });
+    if (current !== listId) return;
+    $("prev").disabled = offset === 0;
+    $("next").disabled = offset >= 10000 || offset + 50 >= data.total;
+    $("page").textContent = data.items.length ? (offset / 50 + 1) + "쪽" : "조회된 경보 없음";
     var body = $("alert-rows");
     body.replaceChildren();
     $("alert-count").textContent = String(data.total);
     data.items.forEach(function (item) {
       var tr = document.createElement("tr");
+      tr.appendChild(textNode("td", item.scope_id));
       tr.appendChild(textNode("td", item.alert_id));
-      tr.appendChild(textNode("td", item.severity));
-      tr.appendChild(textNode("td", item.state));
+      tr.appendChild(textNode("td", label(item.severity)));
+      tr.appendChild(textNode("td", label(item.state)));
       tr.appendChild(textNode("td", item.version));
       var action = document.createElement("td");
       var button = document.createElement("button");
       button.type = "button";
       button.className = "secondary";
-      button.textContent = "Open";
+      button.textContent = "상세 보기";
       button.addEventListener("click", function () { openAlert(item.alert_id, item.scope_id); });
       action.appendChild(button);
       tr.appendChild(action);
@@ -212,13 +402,19 @@
   }
 
   async function openAlert(alertId, scopeId) {
+    clearDetail();
+    const id = detailId;
     try {
-      selected = await api(alertUrl(alertId, scopeId), { headers: authHeaders() });
+      const detail = await api(alertUrl(alertId, scopeId), { headers: authHeaders() });
+      if (id !== detailId) return;
+      selected = detail;
+      $("actions").hidden = false;
+      $("detail").focus();
       renderDetail(selected);
-      setStatus("Alert loaded.");
+      setStatus("경보를 불러왔습니다.");
     } catch (err) {
       if (ignoreFailure(err)) return;
-      setStatus(err.message, true);
+      setStatus("요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
     }
   }
 
@@ -233,13 +429,13 @@
       ? explanation.status : "unavailable";
     var block = document.createElement("div");
     block.className = "explanation";
-    block.appendChild(textNode("p", "Explanation: " + status));
+    block.appendChild(textNode("p", "설명 상태 · " + label(status)));
     var body = null;
     if (status === "generated") body = explanation.text;
     else if (fallbackStates.indexOf(status) !== -1) body = explanation.fallback_text;
     if (body) block.appendChild(textNode("p", body));
     if (explanation && explanation.error_code) {
-      block.appendChild(textNode("p", "Explanation error: " + explanation.error_code));
+      block.appendChild(textNode("p", "설명 오류 · " + explanation.error_code));
     }
     return block;
   }
@@ -247,8 +443,8 @@
   function renderDetail(alert) {
     var root = $("detail");
     root.replaceChildren();
-    root.appendChild(textNode("h2", "Alert " + alert.alert_id));
-    root.appendChild(textNode("p", "Scope " + alert.scope_id + " · state " + alert.state + " · severity " + alert.severity + " · version " + alert.version));
+    root.appendChild(textNode("h2", "경보 " + alert.alert_id));
+    root.appendChild(textNode("p", "범위 " + alert.scope_id + " · 상태 " + label(alert.state) + " · 심각도 " + label(alert.severity) + " · 버전 " + alert.version));
     if (alert.notes) {
       var notes = document.createElement("div");
       notes.className = "card";
@@ -260,24 +456,25 @@
       block.className = "card";
       var event = item.event || {};
       var detection = item.detection || {};
-      block.appendChild(textNode("p", "Event " + event.event_id + " · host " + event.host_id + " · actor " + event.actor_id + " · session " + (event.session_id || "unknown")));
+      block.appendChild(textNode("p", "이벤트 " + event.event_id + " · 호스트 " + event.host_id + " · 계정 " + event.actor_id + " · 세션 " + (event.session_id || "unknown")));
       block.appendChild(textNode("p", event.command_redacted || event.raw_text_redacted || ""));
-      block.appendChild(textNode("p", "Detection " + detection.detection_id + " · " + detection.status + " · generation " + detection.generation));
+      block.appendChild(textNode("p", "판정 " + detection.detection_id + " · " + detection.status + " · 세대 " + detection.generation));
       var hits = (item.rule_hits || []).map(function (hit) { return hit.rule_id; }).join(", ");
-      block.appendChild(textNode("p", hits ? "Rules: " + hits : "Rules: none"));
+      block.appendChild(textNode("p", hits ? "규칙 " + hits : "일치 규칙 없음"));
       block.appendChild(renderExplanation(item.explanation));
       root.appendChild(block);
     });
     $("triage-status").value = alert.state;
     $("triage-notes").value = alert.notes || "";
-    $("case-title").value = "Case for " + alert.alert_id;
+    $("case-title").value = "조사 대상 " + alert.alert_id;
   }
 
   async function saveTriage(event) {
     event.preventDefault();
     if (!selected) return;
     try {
-      selected = await api(alertUrl(selected.alert_id, selected.scope_id), {
+      const id = detailId;
+      const updated = await api(alertUrl(selected.alert_id, selected.scope_id), {
         method: "PATCH",
         headers: authHeaders({
           "Content-Type": "application/json",
@@ -289,12 +486,14 @@
           notes: $("triage-notes").value
         })
       });
+      if (id !== detailId) return;
+      selected = updated;
       renderDetail(selected);
       await refreshAlerts();
-      setStatus("Alert updated.");
+      setStatus("상태를 저장했습니다.");
     } catch (err) {
       if (ignoreFailure(err)) return;
-      setStatus(err.status === 412 ? "Stale version. Reload the alert." : err.message, true);
+      setStatus(err.status === 412 ? "경보가 변경됐습니다. 다시 불러오세요." : "요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
     }
   }
 
@@ -302,6 +501,7 @@
     event.preventDefault();
     if (!selected) return;
     try {
+      const id = detailId;
       var created = await api("/api/v2/cases", {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
@@ -312,22 +512,33 @@
           summary: $("case-summary").value
         })
       });
-      $("case-result").textContent = "Registered " + created.case_id + " with " + created.evidence.length + " evidence snapshot(s).";
-      setStatus("Case registered.");
+      if (id !== detailId) return;
+      $("case-result").textContent = "사건 " + created.case_id + " · 근거 " + created.evidence.length + "건";
+      setStatus("사건을 등록했습니다.");
     } catch (err) {
       if (ignoreFailure(err)) return;
-      setStatus(err.message, true);
+      setStatus("요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
     }
   }
 
   document.addEventListener("DOMContentLoaded", function () {
     $("login-form").addEventListener("submit", login);
     $("logout").addEventListener("click", logout);
-    $("refresh").addEventListener("click", function () {
-      refreshAlerts().catch(function (err) {
-        if (!ignoreFailure(err)) setStatus(err.message, true);
-      });
+    $("request").addEventListener("submit", submitRequest);
+    document.querySelectorAll("[data-view]").forEach(button => {
+      button.onclick = () => selectView(button.dataset.view);
     });
+    $("prev").onclick = () => changePage(offset - 50);
+    $("next").onclick = () => changePage(offset + 50);
+    $("refresh").onclick = () => changePage(0);
+    function changePage(start) {
+      offset = start;
+      clearDetail();
+      setStatus("");
+      refreshAlerts().catch(function (err) {
+        if (!ignoreFailure(err)) setStatus("요청을 처리할 수 없습니다. 권한과 연결 상태를 확인하세요.", true);
+      });
+    }
     $("triage-form").addEventListener("submit", saveTriage);
     $("case-form").addEventListener("submit", registerCase);
     clearSessionUi();
