@@ -56,12 +56,11 @@
                 </div>
                 <div class="row">
                     <label id="question" class="grow"><span id="prompt"></span><input id="query" autocomplete="off" maxlength="1024"></label>
-                    <label id="scope-field" hidden>조회 범위<select id="scope"></select></label>
+                    <label id="scope-field" hidden>범위 ID (선택)<input id="scope" maxlength="128" autocomplete="off"></label>
                     <button id="run" type="submit">조회</button>
                 </div>
                 <div class="row" id="examples"></div>
             </form>
-            <p id="index-state" class="muted" hidden></p>
             <div id="results" aria-live="polite"></div>
         </section>
         <section id="alerts">
@@ -98,8 +97,8 @@
                         <label for="filter-score">점수</label>
                         <select id="filter-score">
                             <option value="">전체</option>
-                            <option value="high">60% 이상 (높은 점수 확인)</option>
-                            <option value="rule">30% 미만 (낮은 점수 · 규칙 확인)</option>
+                            <option value="high">60% 이상</option>
+                            <option value="rule">30% 미만 규칙 경보</option>
                         </select>
                     </div>
                     <div>
@@ -109,18 +108,13 @@
                             <option value="score">점수 높은 순</option>
                         </select>
                     </div>
-                    <label>담당 구분<select id="filter-assignment">
-                        <option value="">전체</option>
-                        <option value="mine">내 담당만</option>
-                        <option value="unassigned">담당자 없음</option>
-                    </select></label>
                     <button id="refresh" type="button">경보 조회</button>
                     <span class="muted">조회된 경보 <span id="alert-count">0</span></span>
                 </div>
                 <div class="table-wrap">
                 <table>
                     <thead>
-                        <tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th><th>심각도</th><th>상태</th><th>적중 규칙</th><th>담당자</th><th id="scope-column" hidden>범위</th><th>근거</th></tr>
+                        <tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th><th>심각도</th><th>상태</th><th>담당자</th><th>근거</th></tr>
                     </thead>
                     <tbody id="alert-rows"></tbody>
                 </table>
@@ -131,12 +125,10 @@
             <div id="actions" hidden>
             <form id="triage-form" class="card">
                 <h2>경보 처리</h2>
-                <p class="muted">상태를 유지하고 메모만 저장할 수 있습니다. 조사 중으로 저장하면 사건이 등록됩니다. 진행 중인 사건은 결론을 입력하고 해결로 저장하면 종료됩니다.</p>
+                <p class="muted">조사 중으로 저장하면 사건이 등록됩니다. 진행 중인 사건은 결론을 입력하고 해결로 저장하면 종료됩니다.</p>
                 <p id="triage-current" class="muted"></p>
                 <label for="triage-status">상태 변경</label>
                 <select id="triage-status"></select>
-                <label id="assignment-target" hidden>배정할 조사자<select id="investigator"></select></label>
-                <p id="transition-help" aria-live="polite"></p>
                 <label for="triage-notes">조사 메모</label>
                 <textarea id="triage-notes" rows="4" maxlength="4096"></textarea>
                 <div id="resolution" hidden>
@@ -159,6 +151,6 @@
         </div>
     </main>
     <script src="/static/sanitize.js"></script>
-    <script src="/static/app.js?v=merge27-30"></script>
+    <script src="/static/app.js?v=items9-10"></script>
 </body>
 </html>
