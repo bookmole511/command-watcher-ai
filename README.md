@@ -46,6 +46,9 @@ Watcher 소유 테이블(인증·세션·권한·감사·사건과 조사 인덱
   `not_ready`/`schema_migration_required`로 표시되니 `admin migrate`를
   실행하세요. 마이그레이션 이전 방식(`create_all`)으로 만든 기존 배포도
   `admin migrate` 한 번으로 기존 테이블·데이터를 유지한 채 편입됩니다.
+  기록된 버전이 최신이어도 Watcher 소유 테이블·트리거가 누락돼 있으면
+  `admin migrate`가 누락분만 다시 만들고 `repaired:`로 표시합니다(기존
+  데이터·버전 기록은 건드리지 않음).
 
 비밀번호는 대화형 입력(15자 이상)으로 입력하며 명령행 인자에 넣지 않습니다. `--actor`에는 탐지기 이벤트의 `actor_id`를 사용합니다. 범위 전체 허용은 명시적으로 `--all-hosts`, `--all-actors`를 지정해야 합니다. 권한 회수는 `list-grants analyst1`로 ID를 찾고 `revoke <grant_id>`를 실행합니다. `disable-user`는 모든 세션을 폐기합니다. `admin`만으로 조회 권한이 자동 부여되지 않습니다.
 
