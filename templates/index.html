@@ -1,97 +1,133 @@
-<!DOCTYPE html>
-<html lang="en">
+<!doctype html>
+<html lang="ko">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Command Watcher AI</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Command Watcher AI · 보안 조사</title>
     <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-    <header>
-        <div>
-            <h1>Command Watcher AI</h1>
-            <p class="muted">Authenticated alert review. Tokens stay in memory for this page only.</p>
+<header>
+    <div class="brand"><b aria-hidden="true">›_</b> Command Watcher <small>AI</small></div>
+    <div id="session-actions" class="hidden">
+        <span id="who"></span><button id="logout" class="secondary">로그아웃</button>
+    </div>
+</header>
+<main>
+    <p id="status" role="status"></p>
+    <div id="welcome">
+        <div class="intro">
+            <small>SECURITY OPERATIONS</small>
+            <h1>명령 보안 조사실</h1>
+            <p>경보의 근거를 따라가고, 관련 명령을 찾아<br>사건으로 기록하세요.</p>
+            <svg viewBox="0 0 400 104" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M0 54H75L113 16H184L228 60H400M0 86H99L130 55H191L228 92H400M251 60L295 16H400"/>
+                <g fill="#102c3b"><circle cx="75" cy="54" r="6"/><circle cx="184" cy="16" r="6"/><circle cx="251" cy="60" r="6"/><circle cx="130" cy="55" r="6"/><circle cx="339" cy="92" r="6"/></g>
+            </svg>
         </div>
-        <div id="session-actions" class="hidden">
-            <span id="who" class="muted"></span>
-            <button id="logout" class="secondary" type="button">Sign out</button>
-        </div>
-    </header>
-    <main>
-        <p id="status" class="muted"></p>
         <section id="login-card" class="card">
-            <h2>Sign in</h2>
+            <h2>로그인</h2>
             <form id="login-form">
-                <label for="username">Username</label>
+                <label for="username">사용자 이름</label>
                 <input id="username" name="username" autocomplete="username" maxlength="64" required>
-                <label for="password">Password</label>
+                <label for="password">비밀번호</label>
                 <input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
                 <div class="row">
-                    <button type="submit">Sign in</button>
+                    <button type="submit">로그인</button>
                 </div>
             </form>
         </section>
-        <section id="app-card" class="hidden">
+    </div>
+    <div id="app-card" class="hidden">
+        <nav aria-label="조사 메뉴">
+            <button data-view="alerts" aria-pressed="true">경보 조사</button>
+            <button data-view="analysis" aria-pressed="false">명령 분석</button>
+            <button data-view="search" aria-pressed="false">의미 검색</button>
+            <button data-view="reports" aria-pressed="false">감사·추천</button>
+        </nav>
+        <section id="workspace" hidden>
+            <form id="request" class="card">
+                <h2 id="heading"></h2>
+                <p id="hint" class="muted"></p>
+                <div id="report-fields" class="row" hidden>
+                    <label>보고서<select id="kind"><option>감사</option><option>추천</option></select></label>
+                    <label>시작일 (UTC)<input id="from" type="date"></label>
+                    <label>종료일 (UTC, 포함)<input id="until" type="date"></label>
+                </div>
+                <div class="row">
+                    <label id="question" class="grow"><span id="prompt"></span><input id="query" autocomplete="off" maxlength="1024"></label>
+                    <label id="scope-field" hidden>범위 ID (선택)<input id="scope" maxlength="128" autocomplete="off"></label>
+                    <button id="run" type="submit">조회</button>
+                </div>
+                <div class="row" id="examples"></div>
+            </form>
+            <div id="results" aria-live="polite"></div>
+        </section>
+        <section id="alerts">
             <div class="card">
                 <div class="row">
                     <div>
-                        <label for="filter-status">Status</label>
+                        <label for="filter-status">상태</label>
                         <select id="filter-status">
-                            <option value="">All</option>
-                            <option value="open">open</option>
-                            <option value="assigned">assigned</option>
-                            <option value="investigating">investigating</option>
-                            <option value="resolved">resolved</option>
-                            <option value="reopened">reopened</option>
+                            <option value="">전체</option>
+                            <option value="open">신규</option>
+                            <option value="assigned">배정</option>
+                            <option value="investigating">조사 중</option>
+                            <option value="resolved">해결</option>
+                            <option value="reopened">재개</option>
                         </select>
                     </div>
                     <div>
-                        <label for="filter-severity">Severity</label>
+                        <label for="filter-severity">심각도</label>
                         <select id="filter-severity">
-                            <option value="">All</option>
-                            <option value="Low">Low</option>
-                            <option value="Medium">Medium</option>
-                            <option value="High">High</option>
-                            <option value="Critical">Critical</option>
+                            <option value="">전체</option>
+                            <option value="Low">낮음</option>
+                            <option value="Medium">보통</option>
+                            <option value="High">높음</option>
+                            <option value="Critical">긴급</option>
                         </select>
                     </div>
-                    <button id="refresh" type="button">Refresh alerts</button>
-                    <span class="muted">Visible alerts: <span id="alert-count">0</span></span>
+                    <button id="refresh" type="button">경보 조회</button>
+                    <span class="muted">조회된 경보 <span id="alert-count">0</span></span>
                 </div>
                 <div class="table-wrap">
                 <table>
                     <thead>
-                        <tr><th>Alert</th><th>Severity</th><th>Status</th><th>Version</th><th></th></tr>
+                        <tr><th>범위</th><th>경보</th><th>심각도</th><th>상태</th><th>버전</th><th>근거</th></tr>
                     </thead>
                     <tbody id="alert-rows"></tbody>
                 </table>
                 </div>
+                <div class="pager"><button id="prev" class="secondary">이전</button><span id="page"></span><button id="next" class="secondary">다음</button></div>
             </div>
-            <div id="detail" class="card"></div>
+            <div id="detail" tabindex="-1" class="card"></div>
+            <div id="actions" hidden>
             <form id="triage-form" class="card">
-                <h2>Update status</h2>
-                <label for="triage-status">Status</label>
+                <h2>처리 상태 변경</h2>
+                <label for="triage-status">상태</label>
                 <select id="triage-status">
-                    <option value="open">open</option>
-                    <option value="assigned">assigned</option>
-                    <option value="investigating">investigating</option>
-                    <option value="resolved">resolved</option>
-                    <option value="reopened">reopened</option>
+                    <option value="open">신규</option>
+                    <option value="assigned">배정</option>
+                    <option value="investigating">조사 중</option>
+                    <option value="resolved">해결</option>
+                    <option value="reopened">재개</option>
                 </select>
-                <label for="triage-notes">Notes</label>
+                <label for="triage-notes">조사 메모</label>
                 <textarea id="triage-notes" rows="4" maxlength="4096"></textarea>
-                <div class="row"><button type="submit">Save triage</button></div>
+                <div class="row"><button type="submit">상태 저장</button></div>
             </form>
             <form id="case-form" class="card">
-                <h2>Register case</h2>
-                <label for="case-title">Title</label>
-                <input id="case-title" maxlength="256">
-                <label for="case-summary">Summary</label>
+                <h2>사건 등록</h2>
+                <label for="case-title">사건 제목</label>
+                <input required id="case-title" maxlength="256">
+                <label for="case-summary">사건 요약</label>
                 <textarea id="case-summary" rows="3" maxlength="4096"></textarea>
-                <div class="row"><button type="submit">Register case</button></div>
+                <div class="row"><button type="submit">사건 등록</button></div>
                 <p id="case-result" class="muted"></p>
             </form>
+        </div>
         </section>
+        </div>
     </main>
     <script src="/static/sanitize.js"></script>
     <script src="/static/app.js"></script>
