@@ -549,7 +549,7 @@ class DetectionExplanationDisplayTests(unittest.TestCase):
                      "detection_explanations.drop"):
             self.assertNotIn(verb, source)
         admin = (ROOT / "src" / "access" / "admin.py").read_text(encoding="utf-8")
-        self.assertIn("auth_metadata.create_all", admin)
+        self.assertIn("apply_migrations", admin)
         self.assertNotIn("detector_metadata.create_all", admin)
         self.assertNotIn("event_metadata.create_all", admin)
 

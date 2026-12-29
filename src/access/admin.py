@@ -8,14 +8,17 @@ import sys
 from sqlalchemy import select
 
 from src.access.db import configured_engine
-from src.access.schema import auth_metadata, ensure_case_evidence_immutable, grants
+from src.access.migrations import apply_migrations, current_version, latest_version
+from src.access.schema import grants
 from src.api.access import AccessStore, ROLES
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("init", help="Create only watcher-owned tables in WATCHER_AUTH_DB")
+    sub.add_parser("init", help="Apply watcher schema migrations in WATCHER_AUTH_DB")
+    sub.add_parser("migrate", help="Apply pending watcher schema migrations (same as init)")
+    sub.add_parser("schema-version", help="Print current/latest watcher schema version")
     create = sub.add_parser("create-user")
     create.add_argument("username")
     grant = sub.add_parser("grant")
@@ -36,10 +39,13 @@ def main(argv=None):
     engine = None
     try:
         engine = configured_engine()
-        if args.action == "init":
-            auth_metadata.create_all(engine)
-            ensure_case_evidence_immutable(engine)
-            print("Watcher authentication and case schema initialized.")
+        if args.action in ("init", "migrate"):
+            applied = apply_migrations(engine)
+            print(f"Watcher schema at version {current_version(engine)}"
+                  f" (applied: {applied or 'none'}).")
+            return 0
+        if args.action == "schema-version":
+            print(f"current={current_version(engine)} latest={latest_version()}")
             return 0
         store = AccessStore(engine)
         if args.action == "create-user":
