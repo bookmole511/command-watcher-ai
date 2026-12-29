@@ -221,6 +221,7 @@ class StaticConsoleTests(TestCase):
         root = Path(__file__).resolve().parent.parent
         cls.html = (root / "templates" / "index.html").read_text(encoding="utf-8")
         cls.js = (root / "src" / "api" / "static" / "app.js").read_text(encoding="utf-8")
+        cls.css = (root / "src" / "api" / "static" / "app.css").read_text(encoding="utf-8")
         cls.setup = (root / "tools" / "web-use-test" / "setup_accounts.sh").read_text(
             encoding="utf-8")
 
@@ -249,6 +250,16 @@ class StaticConsoleTests(TestCase):
         self.assertNotIn("textNode(\"td\", item.alert_id)", self.js)
         self.assertNotIn("textNode(\"td\", item.version)", self.js)
         self.assertNotIn('"범위 " + alert.scope_id', self.js)
+
+    def test_alert_list_button_and_host_stay_on_one_line(self):
+        # The detail button label must not wrap ("상세 보/기") when the
+        # evidence column is squeezed; nowrap makes the column take the
+        # button's min-content width and flexible text columns shrink.
+        self.assertIn("td button { white-space: nowrap; }", self.css)
+        self.assertIn("#alert-rows td:first-child { white-space: nowrap; }", self.css)
+        # Korean rule phrases wrap between words, not inside a word.
+        self.assertIn("td { word-break: keep-all; }", self.css)
+        self.assertIn('button.textContent = "상세 보기";', self.js)
 
     def test_detail_score_guidance_strings(self):
         # No threshold is stored with a detection, so guidance derives
