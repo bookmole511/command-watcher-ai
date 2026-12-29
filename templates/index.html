@@ -108,7 +108,7 @@
                 <div class="table-wrap">
                 <table>
                     <thead>
-                        <tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th><th>심각도</th><th>상태</th><th>근거</th></tr>
+                        <tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th><th>심각도</th><th>상태</th><th>담당자</th><th>근거</th></tr>
                     </thead>
                     <tbody id="alert-rows"></tbody>
                 </table>
@@ -120,14 +120,9 @@
             <form id="triage-form" class="card">
                 <h2>경보 처리</h2>
                 <p class="muted">조사 중으로 저장하면 사건이 등록됩니다. 진행 중인 사건은 결론을 입력하고 해결로 저장하면 종료됩니다.</p>
-                <label for="triage-status">상태</label>
-                <select id="triage-status">
-                    <option value="open">신규</option>
-                    <option value="assigned">배정</option>
-                    <option value="investigating">조사 중</option>
-                    <option value="resolved">해결</option>
-                    <option value="reopened">재개</option>
-                </select>
+                <p id="triage-current" class="muted"></p>
+                <label for="triage-status">상태 변경</label>
+                <select id="triage-status"></select>
                 <label for="triage-notes">조사 메모</label>
                 <textarea id="triage-notes" rows="4" maxlength="4096"></textarea>
                 <div id="resolution" hidden>
@@ -150,6 +145,6 @@
         </div>
     </main>
     <script src="/static/sanitize.js"></script>
-    <script src="/static/app.js?v=review-2"></script>
+    <script src="/static/app.js?v=items9-10"></script>
 </body>
 </html>
