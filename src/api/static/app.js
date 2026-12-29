@@ -92,11 +92,50 @@
     $("results").appendChild(wrap);
   }
 
+  const unavailableReasons = {
+    collection_gap: "수집 구간에 빈 곳이 있어 판정할 수 없습니다.",
+    collection: "수집 상태를 확인할 수 없어 판정할 수 없습니다.",
+    events: "이벤트 자료를 조회할 수 없어 판정할 수 없습니다.",
+    rule_hits: "규칙 적중 자료를 조회할 수 없어 판정할 수 없습니다."
+  };
+
+  function renderUnavailable(data) {
+    const root = $("results");
+    const report = data.compliance || data.recommendation || {};
+    root.appendChild(textNode("h2", "판정 불가"));
+    const codes = Array.isArray(report.incomplete_sources) ? report.incomplete_sources : [];
+    if (codes.length) {
+      for (const code of codes) {
+        root.appendChild(textNode("p", Object.hasOwn(unavailableReasons, code)
+          ? unavailableReasons[code] : "자료가 불완전해 판정할 수 없습니다. (" + String(code) + ")"));
+      }
+    } else if (data.summary) {
+      root.appendChild(textNode("p", data.summary));
+    } else {
+      root.appendChild(textNode("p", "자료를 확인할 수 없어 판정할 수 없습니다."));
+    }
+    // Partial counts are reference only; never present a score or rate
+    // derived from incomplete sources as a verdict.
+    const audit = data.compliance;
+    const rec = data.recommendation;
+    if (audit && audit.total_events != null) {
+      root.appendChild(textNode("h3", "참고 수치 (판정 불가)"));
+      table([audit], ["total_events", "matched_events", "rule_hit_count", "quarantined_events"]);
+    } else if (rec && rec.summary_stats && rec.summary_stats.total_events != null) {
+      root.appendChild(textNode("h3", "참고 수치 (판정 불가)"));
+      table([rec.summary_stats], ["total_events", "success_count", "failure_count", "unknown"]);
+    }
+  }
+
   function renderResults(data) {
     const root = $("results");
     root.replaceChildren();
     if (data.status === "clarification_needed") {
       root.textContent = "질문을 해석하지 못했습니다. 기간과 조회 대상을 구체적으로 지정하세요.";
+      return;
+    }
+    if (data.status === "unavailable" || data.status === "partial") {
+      renderUnavailable(data);
       return;
     }
     if (!["complete", "empty"].includes(data.status)) throw new Error();

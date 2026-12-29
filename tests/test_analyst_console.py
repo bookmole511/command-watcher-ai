@@ -127,3 +127,34 @@ class ConsoleTests(TestCase):
         self.expect(page.locator("#login-card")).to_be_visible()
         self.expect(result).to_be_empty()
         self.expect(page.locator("#query")).to_have_value("")
+
+
+class UnavailableReasonRenderingTests(TestCase):
+    """Static checks: unavailable reports must show why, not a generic error."""
+
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path
+        cls.js = Path("src/api/static/app.js").read_text(encoding="utf-8")
+        start = cls.js.index("function renderUnavailable")
+        end = cls.js.index("function renderResults")
+        cls.segment = cls.js[start:end]
+
+    def test_collection_gap_reason_in_korean(self):
+        self.assertIn("수집 구간에 빈 곳이 있어 판정할 수 없습니다.", self.js)
+
+    def test_missing_source_reasons(self):
+        for text in ("수집 상태를 확인할 수 없어", "이벤트 자료를 조회할 수 없어",
+                     "규칙 적중 자료를 조회할 수 없어"):
+            self.assertIn(text, self.js)
+
+    def test_unavailable_status_rendered_not_thrown(self):
+        branch = self.js.index('data.status === "unavailable"')
+        throw = self.js.index('!["complete", "empty"].includes(data.status)')
+        self.assertLess(branch, throw)
+        self.assertIn("renderUnavailable(data)", self.js)
+
+    def test_partial_counts_labeled_reference_without_score(self):
+        self.assertIn("참고 수치 (판정 불가)", self.segment)
+        self.assertNotIn('"score"', self.segment)
+        self.assertNotIn("success_rate_display", self.segment)
