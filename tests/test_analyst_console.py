@@ -61,6 +61,8 @@ class ConsoleTests(TestCase):
         page = self.page
         page.locator("#alert-rows tr").filter(has_text="al-dup").locator("button").click()
         self.expect(page.locator("#detail")).to_contain_text("al-dup")
+        # Full masked command with args, not just the command name.
+        self.expect(page.locator("#detail")).to_contain_text("useradd -m bob")
         page.fill("#triage-notes", "<img src=x onerror=alert(1)>")
         page.select_option("#triage-status", "assigned")
         page.click("#triage-form button")
@@ -127,3 +129,26 @@ class ConsoleTests(TestCase):
         self.expect(page.locator("#login-card")).to_be_visible()
         self.expect(result).to_be_empty()
         self.expect(page.locator("#query")).to_have_value("")
+
+
+class FullCommandRenderingTests(TestCase):
+    """Alert detail must show the full masked command like command analysis."""
+
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path
+        cls.js = Path("src/api/static/app.js").read_text(encoding="utf-8")
+
+    def test_detail_uses_full_command(self):
+        self.assertIn("fullCommand(event)", self.js)
+        self.assertNotIn("event.command_redacted || event.raw_text_redacted", self.js)
+
+    def test_raw_text_preferred_then_argv_then_name(self):
+        body = self.js.split("function fullCommand(event) {", 1)[1].split("}", 1)[0]
+        self.assertLess(body.index("raw_text_redacted"), body.index("argv_redacted"))
+        self.assertIn("Array.isArray(event.argv_redacted)", body)
+        self.assertIn('return event.command_redacted || "";', self.js)
+
+    def test_args_quoted_and_text_only(self):
+        self.assertIn("quoteArg", self.js)
+        self.assertNotIn("innerHTML", self.js.split("function fullCommand")[1].split("function renderDetail")[0])
