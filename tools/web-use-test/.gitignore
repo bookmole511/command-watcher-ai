@@ -1,0 +1,8 @@
+run/
+logs/
+accounts.txt
+summary.md
+baseline-generations/
+.env
+.secrets.env
+__pycache__/
