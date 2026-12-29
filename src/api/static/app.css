@@ -55,6 +55,8 @@ nav [aria-pressed=true] { color: var(--green); border-bottom-color: var(--green)
 .row { align-items: flex-end; margin: 14px 0; }
 .grow { flex: 1 1 240px; }
 #examples button, .pager button, td button { font-size: 13px; min-height: 32px; padding: 4px 12px; }
+td button { white-space: nowrap; }
+#alert-rows td:first-child { white-space: nowrap; }
 .pager { justify-content: flex-end; margin-top: 14px; }
 #status { min-height: 24px; }
 .muted, #page, #who { font-size: 14px; }
@@ -63,6 +65,7 @@ nav [aria-pressed=true] { color: var(--green); border-bottom-color: var(--green)
 .table-wrap { overflow: auto; max-height: 55vh; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 td, th { text-align: left; padding: 12px; border-bottom: 1px solid #e0eaee; min-width: 72px; }
+td { word-break: keep-all; }
 th { white-space: nowrap; position: sticky; top: 0; background: #edf3f6; }
 tbody tr:hover { background: #f4faf9; }
 .explanation { border-left: 3px solid var(--green); padding-left: 12px; }
