@@ -6,7 +6,8 @@ import json
 from sqlalchemy import delete, insert, or_, select, tuple_, update
 
 from src.access.db import configured_engine
-from src.access.schema import events, index_deletions, index_members, index_metadata, index_runs
+from src.access.migrations import apply_migrations
+from src.access.schema import events, index_deletions, index_members, index_runs
 from src.tools.chroma_retriever import open_index
 
 
@@ -88,13 +89,14 @@ def run(engine, index=None, *, rebuild=False):
 
 def main():
     parser = argparse.ArgumentParser(description="Update the investigation index")
-    parser.add_argument("--init", action="store_true", help="Provision E01 tables only")
+    parser.add_argument("--init", action="store_true",
+                        help="Apply watcher schema migrations (provisions E01 tables)")
     parser.add_argument("--rebuild", action="store_true")
     args = parser.parse_args()
     try:
         engine = configured_engine()
         if args.init:
-            index_metadata.create_all(engine)
+            apply_migrations(engine)
             return 0
         print(json.dumps(run(engine, rebuild=args.rebuild), default=str))
         return 0

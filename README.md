@@ -27,6 +27,26 @@ python3 -m venv .venv
 .venv/bin/python main.py
 ```
 
+### Watcher 스키마 마이그레이션
+
+Watcher 소유 테이블(인증·세션·권한·감사·사건과 조사 인덱스 테이블
+`index_runs`/`index_deletions`/`index_members`)은 전부 `WATCHER_AUTH_DB`에
+있으며, 탐지기 이벤트 DB(`DB_NAME`)에는 만들지 않습니다. 스키마는
+`src/access/migrations.py`의 버전 마이그레이션으로 관리하고 적용 버전은
+`watcher_schema_migrations` 테이블에 기록합니다.
+
+- 설치 순서: 탐지기 DB 마이그레이션(Detector Alembic) → `WATCHER_AUTH_DB`
+  생성 → `.venv/bin/python -m src.access.admin init` (마이그레이션 적용) →
+  `create-user`/`grant` → 기동.
+- 업그레이드: 새 버전 배포 후 기동 전에
+  `.venv/bin/python -m src.access.admin migrate`를 실행합니다(`init`과 동일,
+  멱등). 현재/최신 버전은 `admin schema-version`으로 확인합니다.
+- 기동 probe는 마이그레이션을 자동 실행하지 않습니다(읽기 전용 원칙).
+  인덱스 테이블이 없거나 기록된 버전이 최신보다 낮으면 데이터베이스 상태가
+  `not_ready`/`schema_migration_required`로 표시되니 `admin migrate`를
+  실행하세요. 마이그레이션 이전 방식(`create_all`)으로 만든 기존 배포도
+  `admin migrate` 한 번으로 기존 테이블·데이터를 유지한 채 편입됩니다.
+
 비밀번호는 대화형 입력(15자 이상)으로 입력하며 명령행 인자에 넣지 않습니다. `--actor`에는 탐지기 이벤트의 `actor_id`를 사용합니다. 범위 전체 허용은 명시적으로 `--all-hosts`, `--all-actors`를 지정해야 합니다. 권한 회수는 `list-grants analyst1`로 ID를 찾고 `revoke <grant_id>`를 실행합니다. `disable-user`는 모든 세션을 폐기합니다. `admin`만으로 조회 권한이 자동 부여되지 않습니다.
 
 | API | D01 동작 |

@@ -25,6 +25,7 @@ VECTOR_DIR = PROJECT_ROOT / "data" / "investigation_index"
 EMBEDDING_MODEL_DIR = PROJECT_ROOT / "models" / "embedding"
 
 AUTH_TABLES = ("watcher_users", "watcher_sessions", "watcher_grants")
+INDEX_TABLES = ("index_runs", "index_deletions", "index_members")
 DETECTOR_TABLES = ("events", "detections", "alerts")
 
 
@@ -49,7 +50,7 @@ class ComponentStatus:
         return {"name": self.name, "status": self.status, "reason": self.reason}
 
 
-def _tables_present(engine, names) -> bool:
+def _auth_table_names(engine) -> set:
     from sqlalchemy import inspect
     from src.access.schema import AUTH_SCHEMA
     inspector = inspect(engine)
@@ -59,12 +60,16 @@ def _tables_present(engine, names) -> bool:
     except Exception:
         translate = {}
     auth_schema = translate.get(AUTH_SCHEMA, AUTH_SCHEMA)
-    if auth_schema is None:
-        auth_schema = None
     auth_tables = set(inspector.get_table_names(schema=auth_schema)) if auth_schema else set()
     if not auth_tables:  # sqlite tests translate the auth schema to default
         auth_tables = set(inspector.get_table_names())
-    detector_tables = set(inspector.get_table_names())
+    return auth_tables
+
+
+def _tables_present(engine, names) -> bool:
+    from sqlalchemy import inspect
+    auth_tables = _auth_table_names(engine)
+    detector_tables = set(inspect(engine).get_table_names())
     return all(n in auth_tables for n in AUTH_TABLES) and \
         all(n in detector_tables for n in DETECTOR_TABLES)
 
@@ -78,6 +83,16 @@ def probe_database(engine) -> ComponentStatus:
             conn.execute(text("SELECT 1"))
         if not _tables_present(engine, AUTH_TABLES + DETECTOR_TABLES):
             return ComponentStatus("database", "not_ready", "required_tables_missing")
+        # Watcher-owned schema is provisioned by explicit migrations, never
+        # by startup. A missing index table (e.g. the deletion ledger) or a
+        # recorded version behind latest means the operator has not run
+        # `admin migrate`; surface that instead of silently degrading.
+        from src.access.migrations import current_version, latest_version
+        auth_tables = _auth_table_names(engine)
+        if (any(n not in auth_tables for n in INDEX_TABLES)
+                or current_version(engine) < latest_version()):
+            return ComponentStatus("database", "not_ready",
+                                   "schema_migration_required")
     except Exception:
         return ComponentStatus("database", "not_ready", "database_unavailable")
     return ComponentStatus("database", "ready")

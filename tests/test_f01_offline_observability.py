@@ -18,9 +18,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, insert
 from sqlalchemy.pool import StaticPool
 
-from src.access.schema import (AUTH_SCHEMA, auth_metadata, detections,
-                               event_metadata, explanations, index_metadata,
-                               index_runs)
+from src.access.migrations import apply_migrations
+from src.access.schema import (AUTH_SCHEMA, detections, event_metadata,
+                               explanations, index_runs)
 from src.api.access import AccessStore
 from src.api.main import create_app
 from src.ops.offline_bundle import (BundleError, build_bundle, install_bundle,
@@ -165,9 +165,8 @@ class StartupAndMetricsTests(unittest.TestCase):
         self.engine = create_engine("sqlite://", poolclass=StaticPool,
             connect_args={"check_same_thread": False},
             execution_options={"schema_translate_map": {AUTH_SCHEMA: None}})
-        auth_metadata.create_all(self.engine)
+        apply_migrations(self.engine)
         event_metadata.create_all(self.engine)
-        index_metadata.create_all(self.engine)
         self.store = AccessStore(self.engine, clock=lambda: NOW)
         self.addCleanup(self.engine.dispose)
 

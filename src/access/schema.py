@@ -296,7 +296,9 @@ collector_rows = Table("collector_rows", detector_metadata,
     **OPTIONS)
 
 
-# E01 is provisioned separately by the index operator, never on API startup.
+# E01 index tables live in WATCHER_AUTH_DB (not the detector events DB) and
+# are provisioned by watcher schema migration 001 (src/access/migrations.py),
+# never on API startup.
 index_metadata = MetaData(schema=AUTH_SCHEMA)
 index_runs = Table("index_runs", index_metadata,
     Column("run_id", Integer, primary_key=True, autoincrement=True),
