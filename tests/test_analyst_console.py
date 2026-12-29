@@ -4,6 +4,7 @@ Run with project-local Playwright and python -m pytest tests/test_analyst_consol
 Intercept every browser request and dispatch it to the SQLite FastAPI test app.
 """
 import os
+from pathlib import Path
 from unittest import TestCase, skipUnless
 from urllib.parse import urlsplit
 
@@ -59,10 +60,12 @@ class ConsoleTests(TestCase):
     def test_alert_to_case(self):
         self.open_console(alerts.D02InvestigationTests(), "alice")
         page = self.page
-        page.locator("#alert-rows tr").filter(has_text="al-dup").locator("button").click()
+        page.locator("#alert-rows tr").filter(has_text="useradd -m bob").locator("button").click()
         self.expect(page.locator("#detail")).to_contain_text("al-dup")
         # Full masked command with args, not just the command name.
         self.expect(page.locator("#detail")).to_contain_text("useradd -m bob")
+        self.expect(page.locator("#detail")).to_contain_text("탐지 점수 91%")
+        self.expect(page.locator("#detail")).to_contain_text("판정은 경보로 기록됐")
         page.fill("#triage-notes", "<img src=x onerror=alert(1)>")
         page.select_option("#triage-status", "assigned")
         page.click("#triage-form button")
@@ -71,6 +74,10 @@ class ConsoleTests(TestCase):
         page.fill("#case-summary", "합성 경보 확인")
         page.click("#case-form button")
         self.expect(page.locator("#case-result")).to_contain_text("근거")
+        self.expect(page.locator("#case-close-form")).to_be_visible()
+        page.fill("#case-conclusion", "합성 경보로 결론")
+        page.click("#case-close-form button")
+        self.expect(page.locator("#case-result")).to_contain_text("결론 등록 완료")
 
     def test_scoped_queries_search_reports_and_expiry(self):
         from src.access.index_worker import run
@@ -129,6 +136,258 @@ class ConsoleTests(TestCase):
         self.expect(page.locator("#login-card")).to_be_visible()
         self.expect(result).to_be_empty()
         self.expect(page.locator("#query")).to_have_value("")
+
+
+class StaticConsoleTests(TestCase):
+    """Source-level regressions that run without Chromium."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parent.parent
+        cls.html = (root / "templates" / "index.html").read_text(encoding="utf-8")
+        cls.js = (root / "src" / "api" / "static" / "app.js").read_text(encoding="utf-8")
+        cls.setup = (root / "tools" / "web-use-test" / "setup_accounts.sh").read_text(
+            encoding="utf-8")
+
+    def test_score_filter_and_sort_controls_and_params(self):
+        self.assertIn('id="filter-score"', self.html)
+        self.assertIn("60% 이상", self.html)
+        self.assertIn("30% 미만 규칙 경보", self.html)
+        self.assertIn('id="filter-sort"', self.html)
+        self.assertIn('<option value="recent">최신순</option>', self.html)
+        self.assertIn('<option value="score">점수 높은 순</option>', self.html)
+        self.assertIn('params.set("score_min", "0.6")', self.js)
+        self.assertIn('params.set("score_max", "0.2999")', self.js)
+        self.assertIn('params.set("sort"', self.js)
+
+    def test_alert_list_host_command_columns(self):
+        self.assertIn(
+            "<tr><th>호스트</th><th>명령</th><th>실행 시각</th><th>점수</th>"
+            "<th>심각도</th><th>상태</th><th>근거</th></tr>", self.html)
+        self.assertIn("item.host_id", self.js)
+        self.assertIn("item.command", self.js)
+        self.assertIn("item.occurred_at", self.js)
+        self.assertIn("scorePercent(item.score)", self.js)
+        # Scope/alert_id/version are detail-only, not list columns.
+        self.assertNotIn("textNode(\"td\", item.scope_id)", self.js)
+        self.assertNotIn("textNode(\"td\", item.alert_id)", self.js)
+        self.assertNotIn("textNode(\"td\", item.version)", self.js)
+        self.assertIn('"범위 " + alert.scope_id', self.js)
+
+    def test_detail_score_guidance_strings(self):
+        # No threshold is stored with a detection, so guidance derives
+        # from the stored decision/rule hits and asserts no cutoff or
+        # forced-alert cause.
+        for text in (
+                "탐지 점수 ",
+                "판정은 경보로 기록됐고 규칙 적중이 함께 있습니다",
+                "점수만으로 경보 사유를 확정할 수 없습니다",
+                "저장된 근거만으로 점수 기준을 확인할 수 없습니다",
+                "규칙 적중이 기록됐습니다",
+                "저장된 판정·규칙 근거를 확인하세요",
+                "심각도는 적중 규칙의 위험 등급이라 점수와 따로 정해집니다",
+                "누락 신호: "):
+            self.assertIn(text, self.js)
+        self.assertIn("detection.missing_signals", self.js)
+        self.assertIn('detection.decision === "alert"', self.js)
+        self.assertNotIn("임계값", self.js)
+        self.assertNotIn("강제 경보", self.js)
+        self.assertNotIn("score >= 0.6", self.js)
+
+    def test_help_text_and_case_close_form(self):
+        self.assertIn(
+            "정상 확인이면 메모 남기고 해결로. 비정상이면 사건 등록하면 "
+            "경보가 자동으로 조사 중이 됩니다.", self.html)
+        self.assertIn(
+            "사건 등록은 근거를 고정하는 정식 조사 기록입니다. "
+            "결론을 등록하면 경보가 자동으로 해결됩니다.", self.html)
+        self.assertIn('id="case-close-form"', self.html)
+        self.assertIn('id="case-close-id"', self.html)
+        self.assertIn('id="case-conclusion"', self.html)
+        self.assertIn("사건 결론 등록", self.html)
+        self.assertIn('"/api/v2/cases/" + encodeURIComponent(currentCaseId)', self.js)
+        self.assertIn('method: "PATCH"', self.js)
+        self.assertIn('status: "closed"', self.js)
+        self.assertIn('summary: $("case-conclusion").value', self.js)
+        # The conclusion PATCH carries the case version seen at creation,
+        # so a stale conclusion is rejected instead of overwriting.
+        self.assertIn("currentCaseVersion = created.version", self.js)
+        self.assertIn("expected_version: currentCaseVersion", self.js)
+        self.assertIn("created.alert_state", self.js)
+        self.assertIn("closed.alert_states", self.js)
+
+    def test_write_403_keeps_list_and_detail(self):
+        # Clearing is gated on GET; write 403s surface via errorText instead.
+        self.assertIn(
+            'response.status === 403 && (options.method || "GET")'
+            '.toUpperCase() === "GET"', self.js)
+        self.assertIn(
+            "권한이 없습니다. 상태 변경은 assigner, 사건 등록은 "
+            "investigator 역할이 필요합니다.", self.js)
+        self.assertIn("function errorText(err, fallback)", self.js)
+        for caller in ("saveTriage", "registerCase", "openAlert", "changePage"):
+            self.assertIn(caller, self.js)
+        self.assertGreaterEqual(self.js.count("errorText(err,"), 4)
+
+    def test_setup_accounts_grants_assigner(self):
+        self.assertIn(
+            "grant admin1   --scope \"$SCOPE\" --role assigner"
+            "     --all-hosts --all-actors", self.setup)
+        self.assertIn(
+            "grant analyst1 --scope \"$SCOPE\" --role assigner"
+            "     --all-hosts --all-actors", self.setup)
+
+
+class UnavailableReasonRenderingTests(TestCase):
+    """Static checks: unavailable reports must show why, not a generic error."""
+
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path
+        cls.js = Path("src/api/static/app.js").read_text(encoding="utf-8")
+        start = cls.js.index("function renderUnavailable")
+        end = cls.js.index("function renderResults")
+        cls.segment = cls.js[start:end]
+
+    def test_collection_gap_reason_in_korean(self):
+        self.assertIn("수집 구간에 빈 곳이 있어 판정할 수 없습니다.", self.js)
+
+    def test_missing_source_reasons(self):
+        for text in ("수집 상태를 확인할 수 없어", "이벤트 자료를 조회할 수 없어",
+                     "규칙 적중 자료를 조회할 수 없어"):
+            self.assertIn(text, self.js)
+
+    def test_unavailable_status_rendered_not_thrown(self):
+        branch = self.js.index('data.status === "unavailable"')
+        throw = self.js.index('!["complete", "empty"].includes(data.status)')
+        self.assertLess(branch, throw)
+        self.assertIn("renderUnavailable(data)", self.js)
+
+    def test_partial_counts_labeled_reference_without_score(self):
+        self.assertIn("참고 수치 (판정 불가)", self.segment)
+        self.assertNotIn('"score"', self.segment)
+        self.assertNotIn("success_rate_display", self.segment)
+
+
+@skipUnless(__import__("shutil").which("node"), "node required for JS behavior test")
+class Unavailable503BehaviorTests(TestCase):
+    """Execute app.js under a DOM stub: a 503 structured unavailable report
+    must render its reason, not fall into the generic-error catch.
+
+    Regression: api() threw on the 503 before renderResults/renderUnavailable
+    could run, so collection_gap showed only the generic message. The
+    static checks above could not catch that ordering bug.
+    """
+
+    HARNESS = r"""
+const fs = require("fs");
+const source = fs.readFileSync(process.argv[2], "utf8");
+class El {
+  constructor(tag) {
+    this.tag = tag; this.children = []; this._text = ""; this.value = "";
+    this.hidden = false; this.disabled = false; this.dataset = {};
+    this.classList = {toggle() {}, add() {}, remove() {}};
+  }
+  appendChild(child) { this.children.push(child); return child; }
+  replaceChildren(...children) { this.children = children; this._text = ""; }
+  set textContent(value) { this._text = value == null ? "" : String(value); this.children = []; }
+  get textContent() {
+    return this._text + this.children.map(child => child.textContent).join(" ");
+  }
+  addEventListener(event, fn) { this["on_" + event] = fn; }
+  setAttribute() {}
+  reset() {}
+  focus() {}
+  createTHead() { return new El("thead"); }
+  createTBody() { const body = new El("tbody"); this.children.push(body); return body; }
+  insertRow() { const row = new El("tr"); this.children.push(row); return row; }
+  insertCell() { const cell = new El("td"); this.children.push(cell); return cell; }
+}
+async function run(body) {
+  const elements = {};
+  let domReady = null;
+  global.document = {
+    getElementById(id) { return elements[id] || (elements[id] = new El("div")); },
+    createElement(tag) { return new El(tag); },
+    querySelectorAll() { return []; },
+    addEventListener(event, fn) { if (event === "DOMContentLoaded") domReady = fn; }
+  };
+  global.fetch = async () => ({ok: false, status: 503, json: async () => body});
+  eval(source);
+  domReady();
+  document.getElementById("query").value = "감사";
+  await document.getElementById("request").on_submit({preventDefault() {}});
+  return document.getElementById("results").textContent;
+}
+(async () => {
+  const scenarios = {
+    audit_gap: {status: "unavailable", score: null, compliance: {
+      incomplete_sources: ["collection_gap"], total_events: 10,
+      matched_events: 1, rule_hit_count: 2, quarantined_events: 0, score: 55}},
+    recommendation_gap: {status: "unavailable", recommendation: {
+      incomplete_sources: ["collection_gap"],
+      summary_stats: {total_events: 10, success_count: 7,
+                      failure_count: 1, unknown: 2}}},
+    generic_503: {status: "unavailable", score: null,
+                  code: "WORKFLOW_UNAVAILABLE", retryable: true,
+                  message: "Request failed."},
+    unknown_code: {status: "unavailable", compliance: {
+      incomplete_sources: ["evil_code_xyz"], total_events: 10}},
+    mixed_codes: {status: "unavailable", compliance: {
+      incomplete_sources: ["collection_gap", "evil_code_xyz"],
+      total_events: 10}}
+  };
+  const out = {};
+  for (const [name, body] of Object.entries(scenarios)) out[name] = await run(body);
+  console.log(JSON.stringify(out));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".js", delete=False, encoding="utf-8") as harness:
+            harness.write(cls.HARNESS)
+            harness_path = harness.name
+        try:
+            result = subprocess.run(
+                ["node", harness_path, "src/api/static/app.js"],
+                capture_output=True, text=True, timeout=60)
+        finally:
+            Path(harness_path).unlink(missing_ok=True)
+        if result.returncode != 0:
+            raise AssertionError("node harness failed: " + result.stderr)
+        cls.text = json.loads(result.stdout)
+
+    def test_503_audit_collection_gap_reason_rendered(self):
+        text = self.text["audit_gap"]
+        self.assertIn("판정 불가", text)
+        self.assertIn("수집 구간에 빈 곳이 있어 판정할 수 없습니다.", text)
+        self.assertIn("참고 수치 (판정 불가)", text)
+        self.assertNotIn("잠시 후 다시 시도하세요", text)
+        self.assertNotIn("준수 점수", text)
+        self.assertNotIn("55", text)
+
+    def test_503_recommendation_collection_gap_reason_rendered(self):
+        text = self.text["recommendation_gap"]
+        self.assertIn("수집 구간에 빈 곳이 있어 판정할 수 없습니다.", text)
+        self.assertNotIn("잠시 후 다시 시도하세요", text)
+        self.assertNotIn("성공률", text)
+
+    def test_generic_503_stays_generic_failure(self):
+        text = self.text["generic_503"]
+        self.assertIn("잠시 후 다시 시도하세요", text)
+        self.assertNotIn("수집 구간", text)
+
+    def test_unknown_reason_code_not_rendered(self):
+        for name in ("unknown_code", "mixed_codes"):
+            self.assertNotIn("evil_code_xyz", self.text[name], name)
+        self.assertIn("잠시 후 다시 시도하세요", self.text["unknown_code"])
+        self.assertIn("수집 구간에 빈 곳", self.text["mixed_codes"])
 
 
 class FullCommandRenderingTests(TestCase):
