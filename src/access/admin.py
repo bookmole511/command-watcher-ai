@@ -42,7 +42,8 @@ def main(argv=None):
         if args.action in ("init", "migrate"):
             applied = apply_migrations(engine)
             print(f"Watcher schema at version {current_version(engine)}"
-                  f" (applied: {applied or 'none'}).")
+                  f" (applied: {list(applied) or 'none'},"
+                  f" repaired: {list(applied.repaired) or 'none'}).")
             return 0
         if args.action == "schema-version":
             print(f"current={current_version(engine)} latest={latest_version()}")

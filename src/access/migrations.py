@@ -18,6 +18,13 @@ make provisioning explicit, ordered, and checkable:
   ``schema_migration_required`` when the recorded version is behind.
 - Migration 001 adopts pre-existing deployments: tables that already exist
   are kept as-is, missing ones are created, then version 1 is recorded.
+- Repair: every ``apply_migrations`` run also recreates watcher-owned
+  tables/triggers that are missing even when the recorded version is
+  already latest (e.g. ``index_deletions`` dropped by hand), so the
+  ``schema_migration_required`` probe guidance -- run ``admin migrate`` --
+  actually heals the schema. Repair only creates missing objects; it never
+  alters existing tables, data, or version rows, and does not mask other
+  schema drift (changed columns stay changed and probes keep failing).
 
 Future schema changes append a new ``(version, name, function)`` entry to
 ``MIGRATIONS``; never edit a released migration. Each migration runs in one
@@ -30,7 +37,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, Integer, MetaData, Table, inspect, select
+from sqlalchemy import Column, Integer, MetaData, Table, inspect, select, text
 
 from src.access.schema import (
     AUTH_SCHEMA, OPTIONS, UTC_DT, auth_metadata,
@@ -91,11 +98,78 @@ def current_version(engine) -> int:
     return versions[-1] if versions else 0
 
 
-def apply_migrations(engine) -> list[int]:
-    """Apply pending migrations in order; return versions applied by this run.
+class MigrationResult(list):
+    """Versions applied by one run, plus objects repaired by that run.
 
-    Idempotent: re-running with nothing pending returns ``[]`` and changes
-    nothing. A migration that raises records no version row.
+    Behaves as the plain ``list[int]`` of applied versions for existing
+    callers; ``repaired`` names watcher-owned tables/triggers that were
+    missing and got recreated.
+    """
+
+    def __init__(self, applied=(), repaired=()):
+        super().__init__(applied)
+        self.repaired = tuple(repaired)
+
+
+def _auth_table_names(connection) -> set[str]:
+    inspector = inspect(connection)
+    if connection.dialect.name == "sqlite":
+        return set(inspector.get_table_names())
+    translate = connection.get_execution_options().get(
+        "schema_translate_map") or {}
+    auth_schema = translate.get(AUTH_SCHEMA, AUTH_SCHEMA)
+    return set(inspector.get_table_names(schema=auth_schema))
+
+
+def _trigger_names(connection) -> set[str]:
+    if connection.dialect.name == "sqlite":
+        rows = connection.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='trigger'"
+        )).scalars().all()
+    else:
+        translate = connection.get_execution_options().get(
+            "schema_translate_map") or {}
+        auth_schema = translate.get(AUTH_SCHEMA, AUTH_SCHEMA)
+        rows = connection.execute(text(
+            "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
+            "WHERE TRIGGER_SCHEMA = :schema"), {"schema": auth_schema}
+        ).scalars().all()
+    return {name for name in rows
+            if name.startswith("trg_watcher_case_evidence_")}
+
+
+def repair_missing_objects(engine) -> list[str]:
+    """Recreate missing watcher-owned tables/triggers; return their names.
+
+    Only missing objects are created (``checkfirst``); existing tables,
+    data, and version rows are untouched.
+    """
+    repaired = []
+    with engine.begin() as connection:
+        present = _auth_table_names(connection)
+        for metadata in (auth_metadata, index_metadata):
+            missing = [table for table in metadata.tables.values()
+                       if table.name not in present]
+            if missing:
+                metadata.create_all(connection, tables=missing,
+                                    checkfirst=True)
+                repaired.extend(table.name for table in missing)
+        triggers_before = _trigger_names(connection)
+        ensure_case_evidence_immutable(connection)
+        repaired.extend(sorted(_trigger_names(connection) - triggers_before))
+    return repaired
+
+
+def apply_migrations(engine) -> MigrationResult:
+    """Apply pending migrations in order, then repair missing objects.
+
+    Returns a ``MigrationResult``: the versions applied by this run (a
+    plain list for existing callers) with ``.repaired`` naming any
+    watcher-owned tables/triggers recreated because they were missing
+    despite the recorded version being current. Idempotent: re-running
+    with nothing pending and nothing missing returns ``[]`` with
+    ``repaired == ()`` and changes nothing. A migration that raises
+    records no version row.
     """
     _migration_metadata.create_all(engine, checkfirst=True)
     done = set(applied_versions(engine))
@@ -109,4 +183,5 @@ def apply_migrations(engine) -> list[int]:
                 version=version,
                 applied_at=datetime.now(timezone.utc).replace(tzinfo=None)))
         applied.append(version)
-    return applied
+    repaired = repair_missing_objects(engine)
+    return MigrationResult(applied, repaired)

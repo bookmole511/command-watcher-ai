@@ -128,6 +128,57 @@ class SchemaMigrationTests(unittest.TestCase):
         self.assertEqual((status.status, status.reason),
                          ("not_ready", "schema_migration_required"))
 
+    def test_repair_recreates_dropped_tables_when_version_current(self):
+        # Regression (2026-12-29): after migration, dropping index_deletions
+        # made the probe report schema_migration_required, but re-running
+        # migrate did nothing because the version was already latest.
+        event_metadata.create_all(self.engine)
+        apply_migrations(self.engine)
+        with self.engine.begin() as conn:
+            conn.execute(insert(users).values(
+                user_id="u1", username="analyst1", password_hash="x",
+                created_at=NOW))
+            conn.exec_driver_sql("DROP TABLE index_deletions")
+        status = probe_database(self.engine)
+        self.assertEqual((status.status, status.reason),
+                         ("not_ready", "schema_migration_required"))
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("DROP TABLE watcher_sessions")
+        result = apply_migrations(self.engine)
+        self.assertEqual(list(result), [])
+        self.assertEqual(set(result.repaired),
+                         {"index_deletions", "watcher_sessions"})
+        names = self.table_names()
+        self.assertIn("index_deletions", names)
+        self.assertIn("watcher_sessions", names)
+        # Existing data and version rows are untouched.
+        with self.engine.connect() as conn:
+            usernames = conn.execute(
+                select(users.c.username)).scalars().all()
+            version_rows = conn.execute(select(schema_migrations)).all()
+        self.assertEqual(usernames, ["analyst1"])
+        self.assertEqual(len(version_rows), 1)
+        self.assertEqual(probe_database(self.engine).status, "ready")
+        # Still idempotent afterwards.
+        result = apply_migrations(self.engine)
+        self.assertEqual(list(result), [])
+        self.assertEqual(result.repaired, ())
+
+    def test_repair_recreates_dropped_triggers(self):
+        apply_migrations(self.engine)
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "DROP TRIGGER trg_watcher_case_evidence_no_update")
+        result = apply_migrations(self.engine)
+        self.assertEqual(list(result), [])
+        self.assertEqual(result.repaired,
+                         ("trg_watcher_case_evidence_no_update",))
+        with self.engine.connect() as conn:
+            triggers = conn.execute(text(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"
+            )).scalars().all()
+        self.assertEqual(len(triggers), 2)
+
     def test_admin_cli_exposes_migrate_and_schema_version(self):
         from src.access.admin import main
         with self.assertRaises(SystemExit) as caught:
