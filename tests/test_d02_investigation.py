@@ -170,6 +170,10 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertEqual(detail.headers["etag"], '"1"')
         self.assertEqual(len(body["evidence"]), 1)
         self.assertEqual(body["evidence"][0]["event"]["event_id"], "evt-dup")
+        # Detail payload carries masked args so the UI can show full command.
+        self.assertEqual(body["evidence"][0]["event"]["argv_redacted"],
+                         ["useradd", "-m", "bob"])
+        self.assertIn("raw_text_redacted", body["evidence"][0]["event"])
         self.assertEqual(body["evidence"][0]["detection"]["generation"], "g-1")
         self.assertEqual(body["evidence"][0]["rule_hits"][0]["rule_id"], "POL-020")
         patched = self.client.patch("/api/v2/alerts/al-dup", headers={**h, "If-Match": '"1"'},
