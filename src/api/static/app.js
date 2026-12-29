@@ -2,6 +2,7 @@
   var token = null;
   var selected = null;
   var currentCaseId = null;
+  var currentCaseVersion = null;
   var sessionGen = 0;
   var resetting = false;
   var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -262,6 +263,7 @@
     detailId++;
     selected = null;
     currentCaseId = null;
+    currentCaseVersion = null;
     $("actions").hidden = true;
     $("case-close-form").hidden = true;
     $("case-close-id").textContent = "";
@@ -506,16 +508,21 @@
       block.appendChild(textNode("p", "판정 " + detection.detection_id + " · " + detection.status + " · 세대 " + detection.generation));
       var hits = (item.rule_hits || []).map(function (hit) { return hit.rule_id; }).join(", ");
       block.appendChild(textNode("p", hits ? "규칙 " + hits : "일치 규칙 없음"));
-      // Score guidance from stored fields only; per-signal contributions
-      // are not stored, so no breakdown numbers are shown.
+      // Score guidance from stored fields only. No threshold or
+      // per-signal contribution is stored with the detection, so the
+      // text reports the stored decision and rule hits without
+      // asserting a numeric cutoff or a forced-alert cause.
       var score = detection.score;
+      var hasRuleHits = (item.rule_hits || []).length > 0;
+      block.appendChild(textNode("p", "탐지 점수 " + scorePercent(score)));
       block.appendChild(textNode("p",
-        "탐지 점수 " + scorePercent(score) + " · 임계값 60%"));
-      block.appendChild(textNode("p",
-        typeof score === "number" && score >= 0.6 ? "점수가 임계값을 넘어 경보" :
-        (item.rule_hits || []).length
-          ? "규칙 적중 강제 경보: 통계 점수는 낮아도 금지 규칙이라 경보입니다" :
-          "점수·규칙 외 근거를 확인하세요"));
+        detection.decision === "alert" && hasRuleHits
+          ? "판정은 경보로 기록됐고 규칙 적중이 함께 있습니다. 점수만으로 경보 사유를 확정할 수 없습니다" :
+        detection.decision === "alert"
+          ? "판정은 경보로 기록됐습니다. 저장된 근거만으로 점수 기준을 확인할 수 없습니다" :
+        hasRuleHits
+          ? "규칙 적중이 기록됐습니다. 저장된 판정과 규칙 근거를 함께 확인하세요" :
+          "저장된 판정·규칙 근거를 확인하세요"));
       block.appendChild(textNode("p",
         "심각도는 적중 규칙의 위험 등급이라 점수와 따로 정해집니다"));
       var missing = detection.missing_signals || [];
@@ -575,6 +582,7 @@
       });
       if (id !== detailId) return;
       currentCaseId = created.case_id;
+      currentCaseVersion = created.version;
       var result = "사건 " + created.case_id + " · 근거 " +
         (created.evidence || []).length + "건";
       if (created.alert_state) {
@@ -615,7 +623,8 @@
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           status: "closed",
-          summary: $("case-conclusion").value
+          summary: $("case-conclusion").value,
+          expected_version: currentCaseVersion
         })
       });
       if (id !== detailId) return;
@@ -625,6 +634,7 @@
       var result = "사건 " + (closed.case_id || currentCaseId) + " 결론 등록 완료";
       if (states.length) result += " · 경보 상태 " + states.join(", ");
       currentCaseId = null;
+      currentCaseVersion = null;
       $("case-close-form").hidden = true;
       $("case-conclusion").value = "";
       var refreshFailed = false;
@@ -642,7 +652,9 @@
       if (!refreshFailed) setStatus("사건 결론을 등록했습니다.");
     } catch (err) {
       if (ignoreFailure(err)) return;
-      setStatus(errorText(err, "사건 결론을 등록하지 못했습니다. 잠시 후 다시 시도하세요."), true);
+      setStatus(err && err.status === 412
+        ? "사건이 변경됐습니다. 결론이 덮어써지지 않았습니다. 다시 불러오세요."
+        : errorText(err, "사건 결론을 등록하지 못했습니다. 잠시 후 다시 시도하세요."), true);
     }
   }
 

@@ -949,19 +949,21 @@ class InvestigationRepository:
                 return _DENIED
             current_status = case_row["status"]
             current_version = int(case_row["version"])
-            same_status = status is not None and status == current_status
-            # A same-status repeat is idempotent, so a stale
-            # expected_version from the original request does not fail it.
-            if (expected_version is not None
-                    and expected_version != current_version and not same_status):
-                return _PRECONDITION
-            if (status is not None and not same_status
-                    and status not in CASE_TRANSITIONS.get(current_status, frozenset())):
-                raise AccessFailure("INVALID_REQUEST", 422)
             next_status = current_status if status is None else status
             next_summary = case_row["summary"] if summary is None else summary
             changed = (next_status != current_status
                        or next_summary != case_row["summary"])
+            # Only an identical resend is idempotent: a stale
+            # expected_version may repeat the exact current status and
+            # summary, but any change based on a stale version is a
+            # precondition failure instead of silently overwriting the
+            # newer conclusion.
+            if (expected_version is not None
+                    and expected_version != current_version and changed):
+                return _PRECONDITION
+            if (next_status != current_status
+                    and next_status not in CASE_TRANSITIONS.get(current_status, frozenset())):
+                raise AccessFailure("INVALID_REQUEST", 422)
             now = self._store.now(conn)
             if changed:
                 updated = conn.execute(update(cases).where(

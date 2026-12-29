@@ -799,6 +799,52 @@ class D02InvestigationTests(unittest.TestCase):
         self.assertEqual(reclosed.json()["alert_states"],
                          [{"alert_id": "al-dup", "state": "resolved", "version": 5}])
 
+    def test_case_close_stale_changed_conclusion_is_412_not_overwrite(self):
+        """Dot scenario: same closed status, stale version, new conclusion.
+
+        Only an identical resend is idempotent; a changed summary based
+        on a stale expected_version must fail 412 and keep the first
+        conclusion instead of overwriting it.
+        """
+        headers = self.headers(self.login())
+        created = self.client.post("/api/v2/cases", headers=headers, json={
+            "alert_id": "al-dup", "scope_id": "a", "title": "stale",
+            "summary": "initial"})
+        self.assertEqual(created.status_code, 201, created.text)
+        case_url = "/api/v2/cases/" + created.json()["case_id"]
+        first = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "summary": "conclusion A",
+            "expected_version": 1, "scope_id": "a"})
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["version"], 2)
+        # Identical resend with the stale version: idempotent, no bump.
+        resend = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "summary": "conclusion A",
+            "expected_version": 1, "scope_id": "a"})
+        self.assertEqual(resend.status_code, 200, resend.text)
+        self.assertEqual(resend.json()["version"], 2)
+        # Same closed status but a different conclusion, stale version.
+        changed = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "summary": "conclusion B",
+            "expected_version": 1, "scope_id": "a"})
+        self.assertEqual(changed.status_code, 412, changed.text)
+        # Summary-only change on a stale version is also rejected.
+        summary_only = self.client.patch(case_url, headers=headers, json={
+            "summary": "conclusion C", "expected_version": 1,
+            "scope_id": "a"})
+        self.assertEqual(summary_only.status_code, 412, summary_only.text)
+        stored = self.client.get(case_url, headers=headers).json()
+        self.assertEqual((stored["status"], stored["summary"],
+                          stored["version"]),
+                         ("closed", "conclusion A", 2))
+        # The current version may still amend the conclusion.
+        amended = self.client.patch(case_url, headers=headers, json={
+            "status": "closed", "summary": "conclusion B",
+            "expected_version": 2, "scope_id": "a"})
+        self.assertEqual(amended.status_code, 200, amended.text)
+        self.assertEqual((amended.json()["summary"],
+                          amended.json()["version"]), ("conclusion B", 3))
+
     def test_patch_case_unauthorized_is_denied(self):
         headers = self.headers(self.login())
         created = self.client.post("/api/v2/cases", headers=headers, json={

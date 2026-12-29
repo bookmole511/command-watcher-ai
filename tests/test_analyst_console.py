@@ -63,7 +63,7 @@ class ConsoleTests(TestCase):
         page.locator("#alert-rows tr").filter(has_text="useradd -m bob").locator("button").click()
         self.expect(page.locator("#detail")).to_contain_text("al-dup")
         self.expect(page.locator("#detail")).to_contain_text("탐지 점수 91%")
-        self.expect(page.locator("#detail")).to_contain_text("점수가 임계값을 넘어 경보")
+        self.expect(page.locator("#detail")).to_contain_text("판정은 경보로 기록됐")
         page.fill("#triage-notes", "<img src=x onerror=alert(1)>")
         page.select_option("#triage-status", "assigned")
         page.click("#triage-form button")
@@ -173,14 +173,24 @@ class StaticConsoleTests(TestCase):
         self.assertIn('"범위 " + alert.scope_id', self.js)
 
     def test_detail_score_guidance_strings(self):
+        # No threshold is stored with a detection, so guidance derives
+        # from the stored decision/rule hits and asserts no cutoff or
+        # forced-alert cause.
         for text in (
-                "탐지 점수 ", " · 임계값 60%", "점수가 임계값을 넘어 경보",
-                "규칙 적중 강제 경보: 통계 점수는 낮아도 금지 규칙이라 경보입니다",
-                "점수·규칙 외 근거를 확인하세요",
+                "탐지 점수 ",
+                "판정은 경보로 기록됐고 규칙 적중이 함께 있습니다",
+                "점수만으로 경보 사유를 확정할 수 없습니다",
+                "저장된 근거만으로 점수 기준을 확인할 수 없습니다",
+                "규칙 적중이 기록됐습니다",
+                "저장된 판정·규칙 근거를 확인하세요",
                 "심각도는 적중 규칙의 위험 등급이라 점수와 따로 정해집니다",
                 "누락 신호: "):
             self.assertIn(text, self.js)
         self.assertIn("detection.missing_signals", self.js)
+        self.assertIn('detection.decision === "alert"', self.js)
+        self.assertNotIn("임계값", self.js)
+        self.assertNotIn("강제 경보", self.js)
+        self.assertNotIn("score >= 0.6", self.js)
 
     def test_help_text_and_case_close_form(self):
         self.assertIn(
@@ -197,6 +207,10 @@ class StaticConsoleTests(TestCase):
         self.assertIn('method: "PATCH"', self.js)
         self.assertIn('status: "closed"', self.js)
         self.assertIn('summary: $("case-conclusion").value', self.js)
+        # The conclusion PATCH carries the case version seen at creation,
+        # so a stale conclusion is rejected instead of overwriting.
+        self.assertIn("currentCaseVersion = created.version", self.js)
+        self.assertIn("expected_version: currentCaseVersion", self.js)
         self.assertIn("created.alert_state", self.js)
         self.assertIn("closed.alert_states", self.js)
 
