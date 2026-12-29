@@ -440,6 +440,23 @@
     return block;
   }
 
+  function quoteArg(arg) {
+    var value = String(arg);
+    if (value && !/[\s'"\\]/.test(value)) return value;
+    return "'" + value.replace(/'/g, "'\\''") + "'";
+  }
+
+  // Full masked command, matching command analysis: raw text when stored,
+  // otherwise the masked argv (argv[0] is the command name). Falls back to
+  // the command name when argv is null/missing.
+  function fullCommand(event) {
+    if (event.raw_text_redacted) return event.raw_text_redacted;
+    if (Array.isArray(event.argv_redacted) && event.argv_redacted.length) {
+      return event.argv_redacted.map(quoteArg).join(" ");
+    }
+    return event.command_redacted || "";
+  }
+
   function renderDetail(alert) {
     var root = $("detail");
     root.replaceChildren();
@@ -457,7 +474,7 @@
       var event = item.event || {};
       var detection = item.detection || {};
       block.appendChild(textNode("p", "이벤트 " + event.event_id + " · 호스트 " + event.host_id + " · 계정 " + event.actor_id + " · 세션 " + (event.session_id || "unknown")));
-      block.appendChild(textNode("p", event.command_redacted || event.raw_text_redacted || ""));
+      block.appendChild(textNode("p", fullCommand(event)));
       block.appendChild(textNode("p", "판정 " + detection.detection_id + " · " + detection.status + " · 세대 " + detection.generation));
       var hits = (item.rule_hits || []).map(function (hit) { return hit.rule_id; }).join(", ");
       block.appendChild(textNode("p", hits ? "규칙 " + hits : "일치 규칙 없음"));
