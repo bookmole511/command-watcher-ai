@@ -6,7 +6,7 @@ built; unscoped results are never filtered after the fact.
 """
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import re
@@ -566,6 +566,11 @@ class InvestigationRepository:
             "updated_at": _iso(row["updated_at"]),
             "notes": self._notes(conn, row["scope_id"], row["alert_id"]),
         }
+        h0 = alert_history.c
+        payload["outcome"] = conn.scalar(select(h0.feedback).where(
+            h0.scope_id == row["scope_id"], h0.alert_id == row["alert_id"],
+            h0.state == "resolved", h0.feedback.is_not(None))
+            .order_by(h0.version.desc()).limit(1)) if row["state"] == "resolved" else None
         if include_evidence:
             payload["evidence"] = self._evidence(conn, ctx, row["scope_id"], row["alert_id"], roles=roles)
             payload["eligible_investigators"] = self._eligible(conn, ctx, row)
@@ -588,6 +593,21 @@ class InvestigationRepository:
             payload["conclusions"] = [
                 {"at": _iso(c["updated_at"]), "summary": c["summary"]}
                 for c in closed.all() if self._case_visible(conn, ctx, c)]
+            actors = {e["actor_id"] for e in self._linked_events(conn, row["scope_id"], row["alert_id"])}
+            since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=30)
+            confirmed = set(conn.scalars(select(alert_history.c.alert_id).where(
+                alert_history.c.scope_id == row["scope_id"],
+                alert_history.c.state == "resolved",
+                alert_history.c.feedback == "abnormal",
+                alert_history.c.changed_at >= since))) if actors else set()
+            payload["account_confirmed_count"] = int(conn.scalar(
+                select(func.count(func.distinct(alert_events.c.alert_id)))
+                .select_from(alert_events.join(events, and_(
+                    events.c.scope_id == alert_events.c.scope_id,
+                    events.c.event_id == alert_events.c.event_id)))
+                .where(alert_events.c.scope_id == row["scope_id"],
+                       alert_events.c.alert_id.in_(confirmed),
+                       events.c.actor_id.in_(actors))) or 0) if confirmed else 0
             payload["case_versions"] = {
                 c["case_id"]: c["version"] for c in self._open_cases(conn, row)
                 if self._case_visible(conn, ctx, c)}
@@ -747,6 +767,8 @@ class InvestigationRepository:
             if workflow and assignee and assignee not in self._eligible(conn, ctx, row):
                 return _DENIED
             next_assignee = row["assignee"] if assignee is None else (assignee or None)
+            if next_state in ("assigned", "investigating") and not next_assignee:
+                next_assignee = ctx.username
             now = self._store.now(conn)
             changed = conn.execute(update(alerts).where(
                 alerts.c.scope_id == row["scope_id"], alerts.c.alert_id == row["alert_id"],
@@ -791,6 +813,8 @@ class InvestigationRepository:
                                       reason=None, request_id=self._request_id, user_id=ctx.user_id)
                 elif conclusion:
                     raise AccessFailure("INVALID_REQUEST", 422)
+            if workflow and state == "resolved" and row["state"] != "resolved" and not feedback:
+                raise AccessFailure("INVALID_REQUEST", 422)
             self._record(conn, ctx, row, next_state, now, feedback)
             if notes is not None:
                 existing = conn.scalar(select(alert_notes.c.alert_id).where(

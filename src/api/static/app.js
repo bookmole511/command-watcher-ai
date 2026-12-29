@@ -5,11 +5,11 @@
     const d = new Date(value);
     if (!Number.isFinite(d.getTime())) return "시각 형식 확인 필요";
     const fmt = date => date.toISOString().slice(0, 19).replace("T", " ");
-    return fmt(new Date(d.getTime() + 32400000)) + " KST (" + fmt(d) + " UTC)";
+    return fmt(new Date(d.getTime() + 32400000));
   }
 
   function exitLabel(code) {
-    return code == null ? "종료 코드 미수집" : code === 0 ? "성공(0)" : "실패(" + code + ")";
+    return code == null ? "종료 코드 미수집" : code === 0 ? "명령 성공" : "명령 실패";
   }
 
   function account(name, id) {
@@ -63,10 +63,10 @@
         for (const [key, heading] of [["linked", "연결된 경보"], ["previous", "같은 계정·호스트의 이전 경보"]]) {
           panel.appendChild(textNode("h4", heading + (data[key].length ? " (최대 5건)" : " · 조회 가능한 기록 없음")));
           for (const ref of data[key]) {
-            const link = textNode("button", label(ref.state) + " · " + timestamp(ref.at));
+            const link = textNode("button", stateLabel(ref) + " · " + timestamp(ref.at));
             link.type = "button";
             link.onclick = () => { selectView("alerts"); openAlert(ref.alert_id, scope); };
-            panel.appendChild(link);
+            link.className = "context-link"; panel.appendChild(link);
           }
         }
       } catch (err) {
@@ -84,7 +84,7 @@
 
   const labels = {
     complete: "판정 완료", partial: "일부 근거로 판정", undetermined: "판정 보류",
-    open: "신규", assigned: "배정", investigating: "조사 중", resolved: "해결", reopened: "재개",
+    open: "신규", assigned: "배정", investigating: "조사 중", resolved: "종결", reopened: "재개",
     Low: "낮음", Medium: "보통", High: "높음", Critical: "긴급",
     generated: "AI 설명", queued: "대기", running: "생성 중", unavailable: "사용 불가",
     deferred_capacity: "용량 보류 · 고정 근거", busy: "처리 지연 · 고정 근거",
@@ -125,9 +125,18 @@
     return "마지막 변경 " + personLabel(last.by, "변경자 미상") + at;
   }
 
+  function stateLabel(alert) {
+    if (alert.state !== "resolved") return label(alert.state);
+    return alert.outcome === "abnormal" ? "종결 · 문제 확정" :
+      alert.outcome === "normal" ? "종결 · 정상" :
+      alert.outcome === "unknown" ? "종결 · 판단 불가" : "종결 · 판단 기록 없음";
+  }
+  function assigneeLabel(alert) {
+    if (alert.assignee) return personLabel(alert.assignee, "없음");
+    return ["assigned","investigating"].includes(alert.state) ? "기록 없음 (배정 상태인데 담당자 미기록)" : "없음";
+  }
   function currentSummary(alert, history) {
-    return "현재: " + label(alert.state) + " · 담당자 " +
-      personLabel(alert.assignee, "없음") + " · " + lastChangeText(history);
+    return "현재: " + stateLabel(alert) + " · 담당자 " + assigneeLabel(alert) + " · " + lastChangeText(history);
   }
 
   function populateTransitions(alert) {
@@ -731,9 +740,9 @@
       tr.appendChild(textNode("td", timestamp(item.occurred_at)));
       tr.appendChild(textNode("td", scorePercent(item.score)));
       tr.appendChild(textNode("td", label(item.severity)));
-      tr.appendChild(textNode("td", label(item.state) + (item.reopen_count ? " · 재개 " + item.reopen_count + "회" : "")));
+      tr.appendChild(textNode("td", stateLabel(item) + (item.reopen_count ? " · 재개 " + item.reopen_count + "회" : "")));
       tr.appendChild(textNode("td", (item.rule_ids || []).map(ruleName).join(", ") || "적중 기록 없음"));
-      tr.appendChild(textNode("td", personLabel(item.assignee, "담당자 없음")));
+      tr.appendChild(textNode("td", assigneeLabel(item)));
       if (scopes.length > 1) tr.appendChild(textNode("td", String(item.scope_id)));
       var action = document.createElement("td");
       var button = document.createElement("button");
@@ -783,7 +792,7 @@
     if (explanation && explanation.error_code) {
       const code = String(explanation.error_code);
       block.appendChild(textNode("p", code.includes("model_mismatch")
-        ? "설명 모델 설정이 어긋났습니다. 고정 근거를 확인하고 운영자에게 알리세요."
+        ? "AI 설명은 모델 이름이 설정과 달라 제외됐습니다. 위 고정 근거로 판단하세요. 새 경보부터는 설정 이름이 자동 적용됩니다."
         : "생성된 설명을 사용할 수 없습니다. 판정 근거를 확인하세요."));
     }
     return block;
@@ -822,7 +831,7 @@
     const closing = resolving && selected && Object.keys(selected.case_versions || {}).length > 0;
     $("resolution").hidden = !resolving;
     $("conclusion-field").hidden = !closing;
-    $("case-conclusion").required = Boolean(closing);
+    $("case-conclusion").required = Boolean(closing); $("feedback").required = Boolean(resolving);
     $("transition-help").textContent = closing ? "결론을 저장하면 사건이 종료됩니다." :
       $("triage-status").value === "investigating" ? "열린 사건이 없으면 새 사건을 등록합니다." :
       resolving ? "해결 판단을 기록합니다. 자동 학습되지 않습니다." : "상태와 메모를 저장합니다.";
@@ -832,7 +841,8 @@
     var root = $("detail");
     root.replaceChildren();
     root.appendChild(textNode("h2", "경보 상세 · 최고 점수 " + scorePercent(alert.score)));
-    root.appendChild(textNode("p", "심각도 " + label(alert.severity) + " · 상태 " + label(alert.state)));
+    root.appendChild(textNode("p", "심각도 " + label(alert.severity) + " · 상태 " + stateLabel(alert)));
+    if (alert.account_confirmed_count) root.appendChild(textNode("p", "이 계정 최근 30일 문제 확정 " + alert.account_confirmed_count + "건"));
     const history = alert.history || [];
     root.appendChild(textNode("p", currentSummary(alert, history)));
     $("triage-current").textContent = currentSummary(alert, history);
@@ -897,8 +907,7 @@
     root.appendChild(textNode("h3", "처리 이력 · 기록 시작 이후 재개 " + reopened + "회"));
     if (!history.length) root.appendChild(textNode("p", "기록된 변경 없음"));
     history.forEach(h => {
-      const feedback = h.feedback === "normal" ? " · 정상 (예외 검토 후보)" :
-        h.feedback === "abnormal" ? " · 비정상 (유사 경보 검토 후보)" : "";
+      const feedback = h.feedback === "normal" ? " · 종결 결과: 정상" : h.feedback === "abnormal" ? " · 종결 결과: 문제 확정" : h.feedback === "unknown" ? " · 종결 결과: 판단 불가" : "";
       root.appendChild(textNode("p", timestamp(h.at) +
         " · " + personLabel(h.by, "변경자 미상") + " · " + label(h.previous) + " → " + label(h.state) + feedback));
     });

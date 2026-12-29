@@ -78,3 +78,5 @@ tbody tr:hover { background: #f4faf9; }
   .row label { flex: 1 1 100%; }
   .row button { flex: auto; }
 }
+
+.context-link { display:block; margin:6px 0; }

@@ -32,7 +32,7 @@ def feedback_for(request):
 class AlertPatchRequest(BaseModel):
     workflow: bool = False
     conclusion: str | None = Field(default=None, max_length=4096)
-    feedback: str | None = Field(default=None, pattern="^(normal|abnormal)$")
+    feedback: str | None = Field(default=None, pattern="^(normal|abnormal|unknown)$")
     case_versions: dict[str, int] | None = None
     expected_version: int | None = Field(default=None, ge=1)
     version: int | None = Field(default=None, ge=1)
