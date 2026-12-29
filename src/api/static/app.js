@@ -92,11 +92,61 @@
     $("results").appendChild(wrap);
   }
 
+  const unavailableReasons = {
+    collection_gap: "수집 구간에 빈 곳이 있어 판정할 수 없습니다.",
+    collection: "수집 상태를 확인할 수 없어 판정할 수 없습니다.",
+    events: "이벤트 자료를 조회할 수 없어 판정할 수 없습니다.",
+    rule_hits: "규칙 적중 자료를 조회할 수 없어 판정할 수 없습니다."
+  };
+
+  // A structured unavailable report is the only 503 body whose reasons may
+  // be shown, and only allowlisted reason codes are ever rendered. A
+  // generic 503 (code/message only, no report) stays a generic failure.
+  function structuredUnavailable(data) {
+    if (!data || typeof data !== "object") return false;
+    if (data.status !== "unavailable" && data.status !== "partial") return false;
+    const report = data.compliance || data.recommendation;
+    if (!report || typeof report !== "object") return false;
+    return Array.isArray(report.incomplete_sources)
+      && report.incomplete_sources.some(code => Object.hasOwn(unavailableReasons, code));
+  }
+
+  function renderUnavailable(data) {
+    const root = $("results");
+    const report = data.compliance || data.recommendation || {};
+    root.appendChild(textNode("h2", "판정 불가"));
+    const codes = Array.isArray(report.incomplete_sources)
+      ? [...new Set(report.incomplete_sources.filter(
+          code => Object.hasOwn(unavailableReasons, code)))] : [];
+    if (codes.length) {
+      for (const code of codes) {
+        root.appendChild(textNode("p", unavailableReasons[code]));
+      }
+    } else {
+      root.appendChild(textNode("p", "자료를 확인할 수 없어 판정할 수 없습니다."));
+    }
+    // Partial counts are reference only; never present a score or rate
+    // derived from incomplete sources as a verdict.
+    const audit = data.compliance;
+    const rec = data.recommendation;
+    if (audit && audit.total_events != null) {
+      root.appendChild(textNode("h3", "참고 수치 (판정 불가)"));
+      table([audit], ["total_events", "matched_events", "rule_hit_count", "quarantined_events"]);
+    } else if (rec && rec.summary_stats && rec.summary_stats.total_events != null) {
+      root.appendChild(textNode("h3", "참고 수치 (판정 불가)"));
+      table([rec.summary_stats], ["total_events", "success_count", "failure_count", "unknown"]);
+    }
+  }
+
   function renderResults(data) {
     const root = $("results");
     root.replaceChildren();
     if (data.status === "clarification_needed") {
       root.textContent = "질문을 해석하지 못했습니다. 기간과 조회 대상을 구체적으로 지정하세요.";
+      return;
+    }
+    if (data.status === "unavailable" || data.status === "partial") {
+      renderUnavailable(data);
       return;
     }
     if (!["complete", "empty"].includes(data.status)) throw new Error();
@@ -161,6 +211,14 @@
       if (id === requestId) renderResults(data);
     } catch (err) {
       if (id !== requestId || ignoreFailure(err)) return;
+      // Unavailable reports arrive as HTTP 503 with a structured body;
+      // render their allowlisted reasons instead of the generic failure.
+      // Any other 503 is a generic failure and shows no report reasons.
+      if (err.status === 503 && structuredUnavailable(err.body)) {
+        root.replaceChildren();
+        renderUnavailable(err.body);
+        return;
+      }
       root.textContent = err.status === 403 ? "조회 권한이 없습니다." :
         err.status === 422 ? "입력 형식을 확인하세요." :
         "자료를 확인할 수 없어 판정할 수 없습니다. 잠시 후 다시 시도하세요.";
@@ -242,6 +300,7 @@
       var error = new Error(message);
       error.status = response.status;
       error.code = body && body.code;
+      error.body = body;
       throw error;
     }
     return body;
