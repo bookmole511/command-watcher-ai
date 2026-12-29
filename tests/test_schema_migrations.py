@@ -41,7 +41,7 @@ class SchemaMigrationTests(unittest.TestCase):
 
     def test_fresh_apply_creates_auth_and_index_tables(self):
         self.assertEqual(current_version(self.engine), 0)
-        self.assertEqual(apply_migrations(self.engine), [1, 2])
+        self.assertEqual(apply_migrations(self.engine), [1, 2, 3])
         names = self.table_names()
         for table in auth_metadata.tables.values():
             self.assertIn(table.name, names)
@@ -56,23 +56,31 @@ class SchemaMigrationTests(unittest.TestCase):
             )).scalars().all()
         self.assertEqual(len(triggers), 2)
         self.assertEqual(current_version(self.engine), latest_version())
-        self.assertEqual(applied_versions(self.engine), [1, 2])
+        self.assertEqual(applied_versions(self.engine), [1, 2, 3])
 
     def test_v1_upgrades_history_only(self):
         from src.access.schema import alert_history
         with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:1]):
             apply_migrations(self.engine)
         alert_history.drop(self.engine)
-        self.assertEqual(apply_migrations(self.engine), [2])
+        self.assertEqual(apply_migrations(self.engine), [2, 3])
         self.assertIn(alert_history.name, self.table_names())
         self.assertEqual(apply_migrations(self.engine), [])
+
+    def test_upgrade_reviews(self):
+        from src.access.schema import feedback_reviews
+        with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:2]):
+            apply_migrations(self.engine)
+        feedback_reviews.drop(self.engine)
+        self.assertEqual(apply_migrations(self.engine), [3])
+        self.assertIn(feedback_reviews.name, self.table_names())
 
     def test_rerun_is_idempotent(self):
         apply_migrations(self.engine)
         self.assertEqual(apply_migrations(self.engine), [])
         with self.engine.connect() as conn:
             rows = conn.execute(select(schema_migrations)).all()
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 3)
 
     def test_adopts_preexisting_tables_and_preserves_data(self):
         # Pre-migration deployment: admin init created auth tables only,
@@ -82,17 +90,17 @@ class SchemaMigrationTests(unittest.TestCase):
             conn.execute(insert(users).values(
                 user_id="u1", username="analyst1", password_hash="x",
                 created_at=NOW))
-        self.assertEqual(apply_migrations(self.engine), [1, 2])
+        self.assertEqual(apply_migrations(self.engine), [1, 2, 3])
         self.assertIn("index_deletions", self.table_names())
         with self.engine.connect() as conn:
             names = conn.execute(select(users.c.username)).scalars().all()
         self.assertEqual(names, ["analyst1"])
-        self.assertEqual(current_version(self.engine), 2)
+        self.assertEqual(current_version(self.engine), 3)
 
     def test_adopts_fully_provisioned_schema(self):
         auth_metadata.create_all(self.engine)
         index_metadata.create_all(self.engine)
-        self.assertEqual(apply_migrations(self.engine), [1, 2])
+        self.assertEqual(apply_migrations(self.engine), [1, 2, 3])
         self.assertEqual(apply_migrations(self.engine), [])
 
     def test_failed_migration_records_no_version(self):
@@ -105,11 +113,11 @@ class SchemaMigrationTests(unittest.TestCase):
 
         with mock.patch.object(
                 migrations, "MIGRATIONS",
-                migrations.MIGRATIONS + ((3, "broken", broken),)):
+                migrations.MIGRATIONS + ((4, "broken", broken),)):
             with self.assertRaises(RuntimeError):
                 apply_migrations(self.engine)
-        self.assertEqual(current_version(self.engine), 2)
-        self.assertEqual(applied_versions(self.engine), [1, 2])
+        self.assertEqual(current_version(self.engine), 3)
+        self.assertEqual(applied_versions(self.engine), [1, 2, 3])
 
     def test_probe_requires_migration(self):
         event_metadata.create_all(self.engine)
@@ -166,7 +174,7 @@ class SchemaMigrationTests(unittest.TestCase):
                 select(users.c.username)).scalars().all()
             version_rows = conn.execute(select(schema_migrations)).all()
         self.assertEqual(usernames, ["analyst1"])
-        self.assertEqual(len(version_rows), 2)
+        self.assertEqual(len(version_rows), 3)
         self.assertEqual(probe_database(self.engine).status, "ready")
         # Still idempotent afterwards.
         result = apply_migrations(self.engine)

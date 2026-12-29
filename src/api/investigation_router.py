@@ -16,6 +16,19 @@ from src.access.investigation import InvestigationRepository
 MAX_BODY_BYTES = 8192
 
 
+class ReviewRequest(BaseModel):
+    scope_id: str = Field(min_length=1, max_length=128)
+    alert_id: str = Field(min_length=1, max_length=128)
+    version: int = Field(ge=1, strict=True)
+    evidence_key: str = Field(pattern="^[0-9a-f]{64}$")
+    decision: str = Field(pattern="^(approved|rejected)$")
+
+
+def feedback_for(request):
+    from src.access.feedback import FeedbackRepository
+    return FeedbackRepository(*principal_for(request), request.state.request_id)
+
+
 class AlertPatchRequest(BaseModel):
     workflow: bool = False
     conclusion: str | None = Field(default=None, max_length=4096)
@@ -151,6 +164,15 @@ def _range(start, end):
 
 def create_investigation_router():
     router = APIRouter(prefix="/api/v2", tags=["investigation"])
+
+    @router.get("/feedback")
+    def feedback_report(request: Request):
+        return feedback_for(request).report()
+
+    @router.post("/feedback")
+    def review(request: Request, raw: bytes = Depends(stream_limited_body)):
+        repo = feedback_for(request)
+        return repo.decide(**_json_model(raw, ReviewRequest).model_dump())
 
     @router.get("/sessions/timeline")
     def session_timeline(start: datetime, end: datetime,
